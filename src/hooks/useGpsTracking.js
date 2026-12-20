@@ -1,99 +1,64 @@
-import { useEffect, useRef } from 'react';
-import { AppState } from 'react-native';
-import * as Location from 'expo-location';
-import * as TaskManager from 'expo-task-manager';
-
-const BACKGROUND_LOCATION_TASK = 'background-location-task';
+import { useEffect, useRef, useState } from 'react';
 
 export const useGpsTracking = (onLocationUpdate) => {
   const onLocationUpdateRef = useRef(onLocationUpdate);
   onLocationUpdateRef.current = onLocationUpdate;
 
+  const [gpsStatus, setGpsStatus] = useState('locating'); // 'locating' | 'active' | 'denied' | 'unavailable' | 'timeout' | 'unsupported'
+  const [gpsError, setGpsError] = useState(null);
+  const [retryTick, setRetryTick] = useState(0);
+
+  const retryGps = () => {
+    setGpsStatus('locating');
+    setGpsError(null);
+    setRetryTick((n) => n + 1);
+  };
+
   useEffect(() => {
-    let foregroundSub = null;
-    let appStateSub = null;
-    let isCancelled = false;
+    if (!navigator.geolocation) {
+      setGpsStatus('unsupported');
+      setGpsError('Geolocation is not supported by this browser.');
+      console.warn('Geolocation API is not supported by this browser.');
+      return undefined;
+    }
 
-    const startTracking = async () => {
-      // 1. Request foreground permissions
-      const { status: fgStatus } = await Location.requestForegroundPermissionsAsync();
-      if (fgStatus !== 'granted' || isCancelled) return;
-
-      // 2. Start high-accuracy foreground tracking (for active UI updates)
-      foregroundSub = await Location.watchPositionAsync(
-        {
-          accuracy: Location.Accuracy.High,
-          distanceInterval: 10,
-          timeInterval: 5000,
-        },
-        (location) => {
-          if (onLocationUpdateRef.current) {
-            onLocationUpdateRef.current({
-              latitude: location.coords.latitude,
-              longitude: location.coords.longitude,
-              speed: location.coords.speed,
-              heading: location.coords.heading,
-            });
-          }
+    const watchId = navigator.geolocation.watchPosition(
+      (position) => {
+        setGpsStatus('active');
+        setGpsError(null);
+        if (onLocationUpdateRef.current && position?.coords) {
+          onLocationUpdateRef.current({
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+            speed: position.coords.speed,
+            heading: position.coords.heading,
+          });
         }
-      );
-
-      // 3. Request background permissions
-      const { status: bgStatus } = await Location.requestBackgroundPermissionsAsync();
-      if (bgStatus !== 'granted' || isCancelled) return;
-
-      // Helper to safely start background service only when app is active
-      const tryStartBackground = async () => {
-        if (AppState.currentState !== 'active' || isCancelled) return;
-        try {
-          const hasSupport = await Location.isBackgroundLocationAvailableAsync();
-          if (!hasSupport) return;
-
-          const isRegistered = await TaskManager.isTaskRegisteredAsync(BACKGROUND_LOCATION_TASK);
-          if (!isRegistered) {
-            await Location.startLocationUpdatesAsync(BACKGROUND_LOCATION_TASK, {
-              accuracy: Location.Accuracy.Balanced,
-              distanceInterval: 10,
-              timeInterval: 10000,
-              foregroundService: {
-                notificationTitle: 'YatraAlert Active',
-                notificationBody: 'Monitoring journey progress and station proximity',
-                notificationColor: '#2563EB',
-              },
-            });
-          }
-        } catch (error) {
-          // Android 12+ prevents starting foreground services from background state;
-          // will retry when AppState becomes active.
+      },
+      (err) => {
+        if (err.code === 1) {
+          setGpsStatus('denied');
+          setGpsError('Location permission denied. Enable GPS access in browser settings.');
+        } else if (err.code === 3) {
+          setGpsStatus('timeout');
+          setGpsError('GPS signal timed out. Retrying...');
+        } else {
+          setGpsStatus('unavailable');
+          setGpsError(err.message || 'Location unavailable.');
         }
-      };
-
-      // Attempt when active
-      await tryStartBackground();
-
-      // Listen for app coming back to foreground (e.g., after OS permission modal closes)
-      appStateSub = AppState.addEventListener('change', (nextState) => {
-        if (nextState === 'active') {
-          tryStartBackground();
-        }
-      });
-    };
-
-    startTracking();
+        console.warn('GPS tracking warning:', err.message);
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 5000,
+        timeout: 15000,
+      }
+    );
 
     return () => {
-      isCancelled = true;
-      if (foregroundSub) {
-        foregroundSub.remove();
-      }
-      if (appStateSub) {
-        appStateSub.remove();
-      }
-      TaskManager.isTaskRegisteredAsync(BACKGROUND_LOCATION_TASK).then(isRegistered => {
-        if (isRegistered) {
-          Location.stopLocationUpdatesAsync(BACKGROUND_LOCATION_TASK).catch(() => {});
-        }
-      });
+      navigator.geolocation.clearWatch(watchId);
     };
-  }, []);
+  }, [retryTick]);
+
+  return { gpsStatus, gpsError, retryGps };
 };

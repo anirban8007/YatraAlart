@@ -1,60 +1,98 @@
 import { useEffect, useRef } from 'react';
-import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
 
-const { ShakeDetectionModule } = NativeModules;
-const shakeEmitter = ShakeDetectionModule ? new NativeEventEmitter(ShakeDetectionModule) : null;
+let shakeConfig = {
+  motionThreshold: 13.0, // m/s^2 for browser DeviceMotionEvent
+  timeWindowMs: 2500,
+  cooldownMs: 5000,
+};
+
+export function needsMotionPermission() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.DeviceMotionEvent !== 'undefined' &&
+    typeof window.DeviceMotionEvent.requestPermission === 'function'
+  );
+}
 
 /**
- * Custom hook to manage lifecycle for the Left -> Right -> Left shake listener.
- *
- * @param {Function} onTriggerSos Callback invoked when the complete Left -> Right -> Left pattern is recognized.
- * @param {boolean} [enabled=true] When false, listener is stopped and subscriptions removed.
+ * Must be called inside a user gesture handler (click/tap) on iOS 13+ Safari.
+ */
+export async function requestMotionPermission() {
+  if (!needsMotionPermission()) {
+    return 'granted';
+  }
+  try {
+    return await window.DeviceMotionEvent.requestPermission();
+  } catch (err) {
+    console.warn('Motion permission request failed:', err);
+    return 'denied';
+  }
+}
+
+/**
+ * Web equivalent of native ShakeDetectionModule.
+ * Listens for Left -> Right -> Left lateral acceleration via DeviceMotionEvent
+ * on supported mobile browsers.
  */
 export const useShakeDetection = (onTriggerSos, enabled = true) => {
   const callbackRef = useRef(onTriggerSos);
   callbackRef.current = onTriggerSos;
 
+  const patternRef = useRef([]);
+  const lastMotionTimeRef = useRef(0);
+  const cooldownUntilRef = useRef(0);
+
   useEffect(() => {
-    if (!enabled || !ShakeDetectionModule || !shakeEmitter) {
-      return;
+    if (!enabled || typeof window === 'undefined' || !('DeviceMotionEvent' in window)) {
+      return undefined;
     }
 
-    // Start native sensor monitoring (calibrates resting gravity and listens at ~10 Hz)
-    try {
-      ShakeDetectionModule.startShakeListener();
-    } catch (e) {
-      console.warn('Could not start ShakeDetectionModule:', e);
-    }
+    const handleMotion = (event) => {
+      const acc = event.acceleration || event.accelerationIncludingGravity;
+      if (!acc || acc.x == null) return;
 
-    const subscription = shakeEmitter.addListener('onSosPatternDetected', () => {
-      if (callbackRef.current) {
-        callbackRef.current();
+      const now = Date.now();
+      if (now < cooldownUntilRef.current) return;
+
+      const xMs2 = acc.x;
+      if (Math.abs(xMs2) < shakeConfig.motionThreshold) return;
+
+      const direction = xMs2 > 0 ? 'RIGHT' : 'LEFT';
+
+      if (patternRef.current.length > 0 && patternRef.current[patternRef.current.length - 1] === direction) {
+        return;
       }
-    });
 
-    // Clean up native listener and subscription on unmount or when disabled
+      if (now - lastMotionTimeRef.current > shakeConfig.timeWindowMs) {
+        patternRef.current = [];
+      }
+
+      lastMotionTimeRef.current = now;
+      patternRef.current.push(direction);
+      if (patternRef.current.length > 3) {
+        patternRef.current.shift();
+      }
+
+      const pattern = patternRef.current.join('-');
+      if (pattern === 'LEFT-RIGHT-LEFT' || pattern === 'RIGHT-LEFT-RIGHT') {
+        patternRef.current = [];
+        cooldownUntilRef.current = now + shakeConfig.cooldownMs;
+        if (navigator.vibrate) {
+          try { navigator.vibrate([300, 100, 300]); } catch (_e) {}
+        }
+        if (callbackRef.current) {
+          callbackRef.current();
+        }
+      }
+    };
+
+    window.addEventListener('devicemotion', handleMotion);
     return () => {
-      try {
-        subscription.remove();
-      } catch (_e) {}
-
-      try {
-        ShakeDetectionModule.stopShakeListener();
-      } catch (e) {
-        console.warn('Could not stop ShakeDetectionModule:', e);
-      }
+      window.removeEventListener('devicemotion', handleMotion);
     };
   }, [enabled]);
 };
 
-/**
- * Helper to adjust sensitivity at runtime (e.g., from settings or testing).
- * @param {number} motionThreshold Lateral acceleration threshold in m/s² (default: 3.5)
- * @param {number} timeWindowMs Max duration for sequence in ms (default: 2000)
- * @param {number} cooldownMs Cooldown after trigger in ms (default: 3000)
- */
-export const configureShakeDetection = (motionThreshold = 35.0, timeWindowMs = 1500, cooldownMs = 5000) => {
-  if (ShakeDetectionModule?.setDetectionConfig) {
-    ShakeDetectionModule.setDetectionConfig(motionThreshold, timeWindowMs, cooldownMs);
-  }
+export const configureShakeDetection = (motionThreshold = 13.0, timeWindowMs = 2500, cooldownMs = 5000) => {
+  shakeConfig = { motionThreshold, timeWindowMs, cooldownMs };
 };

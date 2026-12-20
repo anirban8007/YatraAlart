@@ -23,20 +23,17 @@ export function useTrainJourney({
   const [isCalculating, setIsCalculating] = useState(false);
   const [error, setError] = useState(null);
 
-  // Store initial route data
   const routeDataRef = useRef(null);
 
-  /**
-   * Initializes Train+Road mode with a computed multi-modal route.
-   */
   const startTrainMode = useCallback(async (customDest = null) => {
     const targetDestLat = customDest?.lat ?? destLat;
     const targetDestLng = customDest?.lng ?? destLng;
     const targetDestName = customDest?.name ?? destName;
 
     if (!currentLat || !currentLng || !targetDestLat || !targetDestLng) {
-      setError('Please set a valid destination first.');
-      return false;
+      const msg = 'Please set a valid destination first.';
+      setError(msg);
+      return { ok: false, error: msg };
     }
 
     setIsCalculating(true);
@@ -58,25 +55,22 @@ export function useTrainJourney({
       setActiveLegIndex(0);
       setIsTrainMode(true);
 
-      // Update parent states
       if (setCurrentDurationMin) setCurrentDurationMin(result.totalDurationMin);
       if (setRouteDistance) setRouteDistance(result.totalDistanceKm);
       if (setRouteTime) setRouteTime(result.totalTimeStr);
       if (setRouteCoords) setRouteCoords(result.combinedCoords);
 
       setIsCalculating(false);
-      return true;
+      return { ok: true, error: null };
     } catch (err) {
       console.warn('Failed to build train route:', err);
-      setError(err.message || 'Could not find a train route.');
+      const msg = err.message || 'Could not find a train route.';
+      setError(msg);
       setIsCalculating(false);
-      return false;
+      return { ok: false, error: msg };
     }
   }, [currentLat, currentLng, destLat, destLng, destName, setCurrentDurationMin, setRouteDistance, setRouteTime, setRouteCoords]);
 
-  /**
-   * Clears Train+Road mode and resets to normal road routing.
-   */
   const clearTrainMode = useCallback(() => {
     setIsTrainMode(false);
     setActiveLegIndex(0);
@@ -87,55 +81,37 @@ export function useTrainJourney({
     routeDataRef.current = null;
   }, []);
 
-  /**
-   * Manually switch active leg (0, 1, or 2)
-   */
   const setLeg = useCallback((index) => {
     if (index >= 0 && index < legs.length) {
       setActiveLegIndex(index);
     }
   }, [legs.length]);
 
-  /**
-   * Advance to next leg
-   */
   const nextLeg = useCallback(() => {
     setActiveLegIndex((prev) => Math.min(prev + 1, legs.length - 1));
   }, [legs.length]);
 
-  // ── Auto-transition between legs based on GPS position ──────────────────
   useEffect(() => {
     if (!isTrainMode || !currentLat || !currentLng || legs.length < 3) return;
 
-    // Leg 0: Road -> Origin Station
     if (activeLegIndex === 0 && originStation) {
       const distToStation = distanceM(currentLat, currentLng, originStation.lat, originStation.lng);
-      // Arrived at origin station within 350m or railway detection confirmed on train
       if (distToStation <= 350 || isTrainJourneyDetected) {
-        queueMicrotask(() => {
-          setActiveLegIndex(1);
-        });
+        setActiveLegIndex(1);
       }
     }
 
-    // Leg 1: Train -> Destination Station
     if (activeLegIndex === 1 && destStation) {
       const distToDestStation = distanceM(currentLat, currentLng, destStation.lat, destStation.lng);
-      // Arrived at destination station within 450m
       if (distToDestStation <= 450) {
-        queueMicrotask(() => {
-          setActiveLegIndex(2);
-        });
+        setActiveLegIndex(2);
       }
     }
   }, [isTrainMode, currentLat, currentLng, activeLegIndex, originStation, destStation, isTrainJourneyDetected, legs.length]);
 
-  // ── Live Multi-Modal ETA Updates ─────────────────────────────────────────
   useEffect(() => {
     if (!isTrainMode || !currentLat || !currentLng || legs.length < 3) return;
-
-    const route = routeDataRef.current;
-    if (!route) return;
+    if (!routeDataRef.current) return;
 
     const leg2 = legs[1];
     const leg3 = legs[2];
@@ -144,7 +120,6 @@ export function useTrainJourney({
     let remainingKm = 0;
 
     if (activeLegIndex === 0 && originStation) {
-      // Leg 1 remaining
       const d1M = distanceM(currentLat, currentLng, originStation.lat, originStation.lng);
       const d1Km = d1M / 1000;
       const roadSpeed = Math.max(avgSpeed || 0, 25);
@@ -153,16 +128,14 @@ export function useTrainJourney({
       remainingKm = d1Km + parseFloat(leg2.distanceKm || 0) + parseFloat(leg3.distanceKm || 0);
       remainingMin = d1Min + (leg2.durationMin || 0) + (leg3.durationMin || 0);
     } else if (activeLegIndex === 1 && destStation) {
-      // Leg 2 remaining (Train)
       const dTrainM = distanceM(currentLat, currentLng, destStation.lat, destStation.lng);
       const dTrainKm = (dTrainM / 1000) * 1.2;
-      const trainSpeed = 60; // km/h
+      const trainSpeed = 60;
       const dTrainMin = Math.max(3, Math.round((dTrainKm / trainSpeed) * 60));
 
       remainingKm = dTrainKm + parseFloat(leg3.distanceKm || 0);
       remainingMin = dTrainMin + (leg3.durationMin || 0);
     } else if (activeLegIndex === 2 && destLat && destLng) {
-      // Leg 3 remaining (Road to final destination)
       const d3M = distanceM(currentLat, currentLng, destLat, destLng);
       const d3Km = d3M / 1000;
       const roadSpeed = Math.max(avgSpeed || 0, 25);

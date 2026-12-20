@@ -17,8 +17,7 @@ export function useRailwayDetection(currentLat, currentLng, isMoving) {
 
     const performCheck = async () => {
       try {
-        // ── 1. Immediate Track Detection (400m) ───────────────────────
-        // Determines if the user is physically moving on a train
+        // 1. Immediate Track Detection (400m)
         if (isMoving) {
           const closeResult = await checkRailways(currentLat, currentLng, 400);
           if (closeResult.found) {
@@ -27,28 +26,24 @@ export function useRailwayDetection(currentLat, currentLng, isMoving) {
               ? closeResult.stations[0]
               : closeResult.closest;
             if (station) {
-              queueMicrotask(() => setNearestStation(station));
+              setNearestStation(station);
             }
 
-            // 5 consecutive hits (approx 2.5 minutes) flags as train journey
             if (consecutiveHits.current >= 5 && !isTrainJourney) {
-              queueMicrotask(() => setIsTrainJourney(true));
+              setIsTrainJourney(true);
             }
           } else {
             consecutiveHits.current = 0;
           }
         }
 
-        // ── 2. Regional 30-40 km Scan ─────────────────────────────────
-        // Finds the nearest railway line/station within a 40 km radius
+        // 2. Regional 30-40 km Scan
         const now = Date.now();
-        // Check once per minute, or immediately on first location lock
         if (now - lastRegionalScan.current > 60000 || !nearestTrackDistKm) {
           lastRegionalScan.current = now;
 
           let foundTrack = null;
 
-          // Tier A: Check Supabase PostGIS with 40,000m (40 km) radius
           try {
             const wideResult = await checkRailways(currentLat, currentLng, 40000);
             if (wideResult.found && wideResult.closest) {
@@ -64,7 +59,6 @@ export function useRailwayDetection(currentLat, currentLng, isMoving) {
             // DB fallback handled below
           }
 
-          // Tier B: Fallback to Photon/Nominatim (40 km radius)
           if (!foundTrack) {
             const station = await findNearestStation(currentLat, currentLng, 40);
             if (station) {
@@ -73,21 +67,18 @@ export function useRailwayDetection(currentLat, currentLng, isMoving) {
           }
 
           if (foundTrack) {
-            queueMicrotask(() => {
-              setNearestStation(foundTrack);
-              setNearestTrackDistKm(foundTrack.distanceKm);
+            setNearestStation(foundTrack);
+            setNearestTrackDistKm(foundTrack.distanceKm);
 
-              // Proximity alert: approaching within 800m of a railway line or crossing
-              if (foundTrack.distanceMeters <= 800 && !isTrainJourney) {
-                setIsNearTrack(true);
-                setProximityWarning(
-                  `Approaching railway line / crossing (${foundTrack.name}, ~${foundTrack.distanceMeters}m away)`
-                );
-              } else {
-                setIsNearTrack(false);
-                setProximityWarning(null);
-              }
-            });
+            if (foundTrack.distanceMeters <= 800 && !isTrainJourney) {
+              setIsNearTrack(true);
+              setProximityWarning(
+                `Approaching railway line / crossing (${foundTrack.name}, ~${foundTrack.distanceMeters}m away)`
+              );
+            } else {
+              setIsNearTrack(false);
+              setProximityWarning(null);
+            }
           }
         }
       } catch (e) {
@@ -96,7 +87,7 @@ export function useRailwayDetection(currentLat, currentLng, isMoving) {
     };
 
     performCheck();
-    const interval = setInterval(performCheck, 30000); // 30 seconds
+    const interval = setInterval(performCheck, 30000);
 
     return () => clearInterval(interval);
   }, [currentLat, currentLng, isMoving, isTrainJourney, nearestTrackDistKm]);

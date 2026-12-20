@@ -2,22 +2,20 @@ services:
   - type: web
     name: yatraalert-web
     runtime: static
-    buildCommand: npm install && npm run build:web
+    buildCommand: npm install && npm run build
     staticPublishPath: ./dist
     routes:
       - type: rewrite
         source: /*
         destination: /index.html
-
-  - type: web
-    name: train-track-detector
-    runtime: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app
     envVars:
-      - key: SUPABASE_URL
+      - key: VITE_SUPABASE_URL
         sync: false
-      - key: SUPABASE_KEY
+      - key: VITE_SUPABASE_ANON_KEY
         sync: false
-      - key: OLA_MAPS_API_KEY
+      - key: VITE_OLA_API_KEY
+        sync: false
+      - key: VITE_CLERK_PUBLISHABLE_KEY
+        sync: false
+      - key: VITE_MAPBOX_ACCESS_TOKEN
         sync: false

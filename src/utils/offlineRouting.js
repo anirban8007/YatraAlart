@@ -1,14 +1,17 @@
-import Mapbox from '@rnmapbox/maps';
+import { setJSON } from './storage';
 
+/**
+ * Stores route bounding box metadata for offline awareness on web.
+ * (Replaces native @rnmapbox/maps offlineManager which is Android/iOS only.)
+ */
 export const downloadRouteTiles = async (routeId, bounds) => {
-  await Mapbox.offlineManager.createPack({
-    name: `route_${routeId}`,
-    styleURL: Mapbox.StyleURL.Street,
-    minZoom: 10,
-    maxZoom: 16,
-    bounds: [
-      [bounds.maxLng, bounds.maxLat],
-      [bounds.minLng, bounds.minLat]
-    ]
-  });
+  try {
+    await setJSON('offline_route_bounds', {
+      routeId,
+      bounds,
+      savedAt: Date.now(),
+    });
+  } catch (err) {
+    console.warn('Web offline bounds cache skipped:', err);
+  }
 };

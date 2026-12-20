@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import * as Network from 'expo-network';
 import { getDirections } from '../utils/api';
 import { useKalmanFilter } from './useKalmanFilter';
 import { useMotionTracker } from './useMotionTracker';
+import { useApp } from '../context/AppContext';
 import { getJSON, setJSON } from '../utils/storage';
 
 const CACHED_ROUTE_KEY = 'cached_route';
 
-// Haversine straight-line distance (for offline ETA estimation)
 function getDistanceKm(lat1, lon1, lat2, lon2) {
   const R = 6371;
   const dLat = (lat2 - lat1) * (Math.PI / 180);
@@ -20,64 +19,73 @@ function getDistanceKm(lat1, lon1, lat2, lon2) {
 }
 
 export function useEtaRefresh({
-  destLat, destLng,
-  currentLat, currentLng,
-  setRouteCoords, setRouteDistance, setRouteTime, setCurrentDurationMin,
-  isTrainMode = false
+  destLat,
+  destLng,
+  currentLat,
+  currentLng,
+  setRouteCoords,
+  setRouteDistance,
+  setRouteTime,
+  setCurrentDurationMin,
+  isTrainMode = false,
 }) {
-  const [isOffline, setIsOffline] = useState(false);
+  const { offlineMode } = useApp();
+  const [isOffline, setIsOffline] = useState(!navigator.onLine || offlineMode);
   const { avgSpeed } = useMotionTracker();
 
-  // ── Refs: always hold latest values without restarting the interval ──
-  // FIX Bug #3: Old code had currentLat/currentLng in the dep array,
-  // causing the 30-second interval to reset on every GPS tick (every 5s).
-  // The interval NEVER had a chance to fire. Refs solve this.
-  const latestLoc    = useRef({ lat: currentLat, lng: currentLng });
-  const latestDest   = useRef({ lat: destLat,    lng: destLng    });
-  const latestSpeed  = useRef(avgSpeed);
-  const isTrainRef   = useRef(isTrainMode);
+  const latestLoc = useRef({ lat: currentLat, lng: currentLng });
+  const latestDest = useRef({ lat: destLat, lng: destLng });
+  const latestSpeed = useRef(avgSpeed);
+  const isTrainRef = useRef(isTrainMode);
+  const offlineModeRef = useRef(offlineMode);
 
   const latFilter = useKalmanFilter();
   const lngFilter = useKalmanFilter();
 
-  useEffect(() => { latestLoc.current  = { lat: currentLat, lng: currentLng }; }, [currentLat, currentLng]);
-  useEffect(() => { latestDest.current = { lat: destLat,    lng: destLng    }; }, [destLat, destLng]);
+  useEffect(() => { latestLoc.current = { lat: currentLat, lng: currentLng }; }, [currentLat, currentLng]);
+  useEffect(() => { latestDest.current = { lat: destLat, lng: destLng }; }, [destLat, destLng]);
   useEffect(() => { latestSpeed.current = avgSpeed; }, [avgSpeed]);
   useEffect(() => { isTrainRef.current = isTrainMode; }, [isTrainMode]);
+  useEffect(() => {
+    offlineModeRef.current = offlineMode;
+    setIsOffline(!navigator.onLine || offlineMode);
+  }, [offlineMode]);
 
-  // ── On destination set: restore cached route if we're already offline ──
+  useEffect(() => {
+    const handleOnline = () => setIsOffline(offlineModeRef.current);
+    const handleOffline = () => setIsOffline(true);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
   useEffect(() => {
     if (!destLat || !destLng || isTrainMode) return;
     const restoreCached = async () => {
-      try {
-        const state = await Network.getNetworkStateAsync();
-        if (!(state.isConnected && state.isInternetReachable)) {
-          const cached = await getJSON(CACHED_ROUTE_KEY, null);
-          if (cached?.routeCoords?.length > 0) {
-            setRouteCoords(cached.routeCoords);
-          }
+      if (!navigator.onLine || offlineModeRef.current) {
+        const cached = await getJSON(CACHED_ROUTE_KEY, null);
+        if (cached?.routeCoords?.length > 0) {
+          setRouteCoords(cached.routeCoords);
         }
-      } catch (_e) { /* silent */ }
+      }
     };
     restoreCached();
   }, [destLat, destLng, isTrainMode, setRouteCoords]);
 
-  // ── Main 30-second refresh loop — starts once per destination ──
   useEffect(() => {
     if (!destLat || !destLng || isTrainMode) return;
 
     const updateInterval = setInterval(async () => {
-      if (isTrainRef.current) return; // Managed by useTrainJourney during train mode
+      if (isTrainRef.current) return;
       const lat = latestLoc.current.lat;
       const lng = latestLoc.current.lng;
       if (!lat || !lng) return;
 
-      let offline = false;
-      try {
-        const state = await Network.getNetworkStateAsync();
-        offline = !(state.isConnected && state.isInternetReachable);
-        setIsOffline(offline);
-      } catch (_e) { /* network check failed, assume online */ }
+      const offline = !navigator.onLine || offlineModeRef.current;
+      setIsOffline(offline);
 
       const smoothLat = latFilter.filter(lat);
       const smoothLng = lngFilter.filter(lng);
@@ -85,15 +93,14 @@ export function useEtaRefresh({
       const dLng = latestDest.current.lng;
 
       if (!offline) {
-        // ── ONLINE: fetch live route + ETA ──
         try {
           const data = await getDirections(smoothLat, smoothLng, dLat, dLng);
           if (data.geometry?.coordinates) {
             const formattedCoords = data.geometry.coordinates.map(([clng, clat]) => ({
-              latitude: clat, longitude: clng,
+              latitude: clat,
+              longitude: clng,
             }));
             setRouteCoords(formattedCoords);
-            // FIX Bug #2: cache updated route for offline use
             await setJSON(CACHED_ROUTE_KEY, { routeCoords: formattedCoords, timestamp: Date.now() });
           }
           setRouteDistance(data.distance_km);
@@ -103,7 +110,6 @@ export function useEtaRefresh({
           console.warn('ETA Refresh failed (will retry in 30s):', e);
         }
       } else {
-        // ── OFFLINE: restore cached polyline + speed-based ETA ──
         try {
           const cached = await getJSON(CACHED_ROUTE_KEY, null);
           if (cached?.routeCoords?.length > 0) {
@@ -111,8 +117,8 @@ export function useEtaRefresh({
           }
         } catch (_e) { /* silent */ }
 
-        const remainingKm  = getDistanceKm(smoothLat, smoothLng, dLat, dLng);
-        const speed        = latestSpeed.current > 2 ? latestSpeed.current : 30; // 30 km/h fallback
+        const remainingKm = getDistanceKm(smoothLat, smoothLng, dLat, dLng);
+        const speed = latestSpeed.current > 2 ? latestSpeed.current : 30;
         const estimatedMin = Math.round((remainingKm / speed) * 60);
 
         setRouteDistance(remainingKm.toFixed(1));
@@ -126,7 +132,8 @@ export function useEtaRefresh({
     }, 30000);
 
     return () => clearInterval(updateInterval);
-  }, [destLat, destLng]); // ← Only restarts when destination changes ✓
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [destLat, destLng, isTrainMode]);
 
   return { isOffline };
 }
