@@ -8,6 +8,8 @@ import PairingScreen from './PairingScreen';
 
 import { useApp } from '../context/AppContext';
 import { alertDialog } from '../context/AlertContext';
+import { wakeLockService } from '../platform/platformAdapter';
+import { purgeCompletedTripTrace } from '../utils/dpdpCompliance';
 import { useGpsTracking } from '../hooks/useGpsTracking';
 import { useEtaRefresh } from '../hooks/useEtaRefresh';
 import { downloadRouteTiles } from '../utils/offlineRouting';
@@ -48,12 +50,24 @@ export default function HomeScreen() {
   const [showAlarmOverlay, setShowAlarmOverlay] = useState(false);
   const [showPairing, setShowPairing] = useState(false);
   const [showMotionPrompt, setShowMotionPrompt] = useState(() => needsMotionPermission());
+  const [coachPoliteMode, setCoachPoliteMode] = useState(true);
+  const [alarmOverlayMeta, setAlarmOverlayMeta] = useState({
+    stageLabel: null,
+    customMessage: null,
+    isWalkGuidance: false,
+    exitGateNote: null,
+  });
+  const alertedLegsRef = useRef(new Set());
 
-  // Draggable bottom sheet state (snap points: 15% collapsed, 60% expanded)
-  const [sheetHeightPct, setSheetHeightPct] = useState(56);
-  const [isDraggingSheet, setIsDraggingSheet] = useState(false);
-  const dragStartYRef = useRef(0);
-  const dragStartPctRef = useRef(56);
+  // Left-side sliding drawer state (max 50vw desktop/tablet, 85vw mobile)
+  const [isPanelOpen, setIsPanelOpen] = useState(true);
+  const [isDraggingPanel, setIsDraggingPanel] = useState(false);
+  const [dragTranslateX, setDragTranslateX] = useState(null);
+  const panelRef = useRef(null);
+  const dragStartXRef = useRef(0);
+  const dragStartOpenRef = useRef(true);
+  const dragPanelWidthRef = useRef(420);
+  const dragMovedRef = useRef(false);
 
   const lastRerouteTime = useRef(0);
   const lastRerouteLoc = useRef(null);
@@ -195,9 +209,14 @@ export default function HomeScreen() {
     isTrainMode,
     activeLegIndex,
     legs: trainLegs,
+    activeLeg,
     originStation,
     destStation,
     isCalculating: isTrainCalculating,
+    narrationSummary,
+    cacheHit,
+    missedStopInfo,
+    clearMissedStop,
     startTrainMode,
     clearTrainMode,
     setLeg,
@@ -215,9 +234,146 @@ export default function HomeScreen() {
     setRouteCoords,
   });
 
-  // Watch ETA and Distance to Trigger Alarm
+  // Reset per-leg alarm tracker when alarm is disarmed or route cleared
   useEffect(() => {
-    if (alarmSet && !alarmTriggered) {
+    if (!alarmSet) {
+      alertedLegsRef.current.clear();
+      setAlarmOverlayMeta({
+        stageLabel: null,
+        customMessage: null,
+        isWalkGuidance: false,
+        exitGateNote: null,
+      });
+    }
+  }, [alarmSet]);
+
+  // Helper: reverse route back to a missed station (>1 km overshoot)
+  const handleReverseRouteToMissed = useCallback(async () => {
+    if (!missedStopInfo?.lat || !missedStopInfo?.lng) return;
+    setShowAlarmOverlay(false);
+    setAlarmTriggered(false);
+    clearMissedStop();
+    clearTrainMode();
+    setTravelMode('road');
+    const reverseLabel = `${missedStopInfo.stationName} (Reverse Route)`;
+    setDestLat(missedStopInfo.lat);
+    setDestLng(missedStopInfo.lng);
+    setDestName(reverseLabel);
+    lastRoutedDest.current = `${missedStopInfo.lat},${missedStopInfo.lng}`;
+    await fetchRoadRoute(missedStopInfo.lat, missedStopInfo.lng, currentLat, currentLng);
+  }, [missedStopInfo, clearMissedStop, clearTrainMode, fetchRoadRoute, currentLat, currentLng, setAlarmTriggered, setDestLat, setDestLng, setDestName]);
+
+  // Watch ETA, Distance & Multi-Leg Cascade to Trigger Alarm (ALL v1.0 safety gates preserved)
+  useEffect(() => {
+    if (!alarmSet) {
+      consecutiveAlarmTriggersRef.current = 0;
+      return;
+    }
+
+    // ── MULTI-LEG ALARM CASCADE (Train+Road mode) ──
+    if (isTrainMode && activeLeg) {
+      if (alertedLegsRef.current.has(activeLegIndex)) {
+        consecutiveAlarmTriggersRef.current = 0;
+        return;
+      }
+
+      const mod = String(activeLeg.modality_class || '').toUpperCase();
+
+      // Leg 3 / WALK leg: smooth quiet visual/voice pedestrian guidance (NO loud siren)
+      if (mod === 'WALK') {
+        alertedLegsRef.current.add(activeLegIndex);
+        const meters = activeLeg.baseline_distance_m != null
+          ? Math.round(activeLeg.baseline_distance_m)
+          : Math.round(parseFloat(activeLeg.distanceKm || 0) * 1000);
+        const mins = activeLeg.durationMin || Math.max(1, Math.round((activeLeg.baseline_duration_sec || 0) / 60));
+        setAlarmOverlayMeta({
+          stageLabel: 'WALK GUIDANCE',
+          customMessage: `Walk ${meters} m (${mins} min) to ${activeLeg.to_station_name || destName || 'your destination'}.`,
+          isWalkGuidance: true,
+          exitGateNote: activeLeg.from_gate || activeLeg.to_gate || null,
+        });
+        setAlarmTriggered(true);
+        setShowAlarmOverlay(true);
+        return;
+      }
+
+      // v1.0 Departure Safety Gate (2.0 m/s / 7.2 km/h) still enforced!
+      if (!hasSpeedExceeded2mps) {
+        consecutiveAlarmTriggersRef.current = 0;
+        return;
+      }
+
+      const targetLat = activeLeg.targetLat ?? (activeLegIndex === 0 ? originStation?.lat : destStation?.lat);
+      const targetLng = activeLeg.targetLng ?? (activeLegIndex === 0 ? originStation?.lng : destStation?.lng);
+      const straightKm = currentLat && currentLng && targetLat != null && targetLng != null
+        ? distanceM(currentLat, currentLng, targetLat, targetLng) / 1000
+        : null;
+
+      let shouldFireLeg = false;
+      let stageLabel = 'ALARM';
+      let customMessage = null;
+      let exitGateNote = activeLeg.from_gate || activeLeg.to_gate || null;
+
+      if (mod === 'ROAD') {
+        // Leg 1 (Road): alert 3 minutes before reaching the boarding Metro/Train station
+        const leadMin = 3;
+        const speedKmh = Math.max(avgSpeed || 0, 25);
+        const legRemainingMin = straightKm != null
+          ? (straightKm / speedKmh) * 60
+          : activeLeg.durationMin;
+        const maxPlausibleKm = Math.max(1.5, (leadMin / 60) * 75 + 1.0);
+        if (legRemainingMin != null && legRemainingMin <= leadMin && (straightKm == null || straightKm <= maxPlausibleKm)) {
+          shouldFireLeg = true;
+          stageLabel = 'BOARDING SOON';
+          customMessage = `3 min to ${activeLeg.to_station_name || originStation?.name || 'boarding station'}. Prepare to board!`;
+        }
+      } else {
+        // Leg 2 (METRO / SUBURBAN_RAIL / MAINLINE_RAIL / RRTS): chosen lead time OR 2 stops before alighting
+        const railSpeedKmh = mod === 'METRO' ? 34 : 60;
+        const legRemainingMin = straightKm != null
+          ? ((straightKm * 1.2) / railSpeedKmh) * 60
+          : activeLeg.durationMin;
+        const legTotalKm = Math.max(0.5, parseFloat(activeLeg.distanceKm || 1));
+        const estStopsLeft = activeLeg.stops_count && straightKm != null
+          ? Math.ceil((straightKm / legTotalKm) * activeLeg.stops_count)
+          : null;
+        const maxPlausibleKm = Math.max(1.5, (alarmMinutes / 60) * 75 + 1.0);
+        const withinPlausible = straightKm == null || straightKm <= maxPlausibleKm;
+
+        const timeHit = legRemainingMin != null && legRemainingMin <= alarmMinutes && withinPlausible;
+        const stopsHit = estStopsLeft != null && estStopsLeft <= 2 && estStopsLeft >= 0;
+
+        if (timeHit || stopsHit) {
+          shouldFireLeg = true;
+          stageLabel = mod === 'METRO' ? 'METRO STOP ALERT' : 'TRAIN STOP ALERT';
+          customMessage = stopsHit
+            ? `${estStopsLeft <= 1 ? 'Next stop' : `${estStopsLeft} stops left`}! Approaching ${activeLeg.to_station_name || 'your station'}.`
+            : `Arriving at ${activeLeg.to_station_name || 'your station'} in ~${Math.max(1, Math.round(legRemainingMin))} min!`;
+        }
+      }
+
+      if (shouldFireLeg) {
+        consecutiveAlarmTriggersRef.current += 1;
+        if (consecutiveAlarmTriggersRef.current >= 2) {
+          consecutiveAlarmTriggersRef.current = 0;
+          alertedLegsRef.current.add(activeLegIndex);
+          setAlarmOverlayMeta({
+            stageLabel,
+            customMessage,
+            isWalkGuidance: false,
+            exitGateNote,
+          });
+          setAlarmTriggered(true);
+          setShowAlarmOverlay(true);
+        }
+      } else {
+        consecutiveAlarmTriggersRef.current = 0;
+      }
+      return;
+    }
+
+    // ── ROAD-ONLY MODE (100% unchanged v1.0 logic & safety gates) ──
+    if (!alarmTriggered) {
       if (!hasSpeedExceeded2mps) {
         consecutiveAlarmTriggersRef.current = 0;
         return;
@@ -254,28 +410,53 @@ export default function HomeScreen() {
       }
 
       if (shouldTrigger) {
+        setAlarmOverlayMeta({
+          stageLabel: 'ALARM',
+          customMessage: null,
+          isWalkGuidance: false,
+          exitGateNote: null,
+        });
         setAlarmTriggered(true);
         setShowAlarmOverlay(true);
       }
     } else {
       consecutiveAlarmTriggersRef.current = 0;
     }
-  }, [currentDurationMin, alarmSet, alarmTriggered, alarmMinutes, hasSpeedExceeded2mps, currentLat, currentLng, destLat, destLng, setAlarmTriggered]);
+  }, [
+    currentDurationMin,
+    alarmSet,
+    alarmTriggered,
+    alarmMinutes,
+    hasSpeedExceeded2mps,
+    currentLat,
+    currentLng,
+    destLat,
+    destLng,
+    destName,
+    isTrainMode,
+    activeLeg,
+    activeLegIndex,
+    originStation,
+    destStation,
+    avgSpeed,
+    setAlarmTriggered,
+  ]);
 
-  // Wake Lock API on web — re-acquire automatically when returning to the tab
+  // Wake Lock API via Platform Adapter — re-acquire automatically when returning to the tab
   useEffect(() => {
     let wakeLock = null;
     let unmounted = false;
 
     async function requestWakeLock() {
-      try {
-        if (!unmounted && 'wakeLock' in navigator && document.visibilityState === 'visible') {
-          wakeLock = await navigator.wakeLock.request('screen');
-          wakeLock.addEventListener('release', () => {
+      if (!unmounted && wakeLockService.isSupported() && document.visibilityState === 'visible') {
+        const sentinel = await wakeLockService.request('screen');
+        if (sentinel && !unmounted) {
+          wakeLock = sentinel;
+          wakeLock.addEventListener?.('release', () => {
             wakeLock = null;
           });
         }
-      } catch (_e) {}
+      }
     }
 
     const handleVisibilityChange = () => {
@@ -290,7 +471,7 @@ export default function HomeScreen() {
     return () => {
       unmounted = true;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      try { wakeLock?.release(); } catch (_e) {}
+      wakeLockService.release(wakeLock);
     };
   }, []);
 
@@ -397,34 +578,63 @@ export default function HomeScreen() {
     setShowAlarmOverlay(false);
     clearTrainMode();
     setTravelMode('road');
-    setJSON('cached_route', null);
+    // DPDP Rules 7 & 8: auto-purge raw GPS trace after trip completion
+    purgeCompletedTripTrace({
+      durationMin: initialDurationMinRef.current,
+      distanceKm: initialDistanceKmRef.current,
+      mode: travelMode,
+    });
   };
 
-  // Sheet drag handlers
-  const handleSheetPointerDown = (e) => {
-    dragStartYRef.current = e.clientY;
-    dragStartPctRef.current = sheetHeightPct;
-    setIsDraggingSheet(true);
+  // Left-side drawer horizontal drag & toggle handlers
+  const getPanelWidth = () => panelRef.current?.offsetWidth || Math.min(420, Math.round((window.innerWidth || 1024) * 0.48));
+
+  const handlePanelPointerDown = (e) => {
+    const width = getPanelWidth();
+    dragPanelWidthRef.current = width;
+    dragStartXRef.current = e.clientX;
+    dragStartOpenRef.current = isPanelOpen;
+    dragMovedRef.current = false;
+    setIsDraggingPanel(true);
+    setDragTranslateX(isPanelOpen ? 0 : -width);
     e.currentTarget.setPointerCapture?.(e.pointerId);
   };
 
-  const handleSheetPointerMove = (e) => {
-    if (!isDraggingSheet) return;
-    const vh = window.innerHeight || 800;
-    const deltaPct = ((dragStartYRef.current - e.clientY) / vh) * 100;
-    const next = Math.max(15, Math.min(72, dragStartPctRef.current + deltaPct));
-    setSheetHeightPct(next);
+  const handlePanelPointerMove = (e) => {
+    if (!isDraggingPanel) return;
+    const deltaX = e.clientX - dragStartXRef.current;
+    if (Math.abs(deltaX) > 6) {
+      dragMovedRef.current = true;
+    }
+    const base = dragStartOpenRef.current ? 0 : -dragPanelWidthRef.current;
+    const next = Math.max(-dragPanelWidthRef.current, Math.min(0, base + deltaX));
+    setDragTranslateX(next);
   };
 
-  const handleSheetPointerUp = () => {
-    if (!isDraggingSheet) return;
-    setIsDraggingSheet(false);
-    setSheetHeightPct((prev) => (prev < 36 ? 18 : 56));
+  const handlePanelPointerUp = () => {
+    if (!isDraggingPanel) return;
+    setIsDraggingPanel(false);
+
+    if (!dragMovedRef.current) {
+      // Treat minimal drag as a clean click-to-toggle
+      setIsPanelOpen((prev) => !prev);
+    } else {
+      const width = dragPanelWidthRef.current || 1;
+      const currentX = dragTranslateX ?? 0;
+      const visibleRatio = (width + currentX) / width;
+      setIsPanelOpen(visibleRatio >= 0.4);
+    }
+    setDragTranslateX(null);
   };
 
-  const toggleSheetSnap = () => {
-    setSheetHeightPct((prev) => (prev < 36 ? 56 : 18));
+  const handlePanelHandleKeyDown = (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      setIsPanelOpen((prev) => !prev);
+    }
   };
+
+  const hasTopBanner = Boolean(proximityWarning && !isTrainJourney && !isTrainMode) || Boolean(isTrainJourney && !isTrainMode);
 
   // Render time in Indian Tri-colour
   const renderTricolorTime = (timeStr) => {
@@ -468,6 +678,7 @@ export default function HomeScreen() {
         originStation={originStation}
         destStation={destStation}
         activeLegIndex={activeLegIndex}
+        leftPanelOpen={isPanelOpen}
       />
 
       {/* Top Status Bar */}
@@ -552,29 +763,23 @@ export default function HomeScreen() {
         </div>
       )}
 
-      {/* Sliding Bottom Sheet */}
-      <div
-        className="ya-bottom-sheet"
-        style={{
-          height: `${sheetHeightPct}%`,
-          transition: isDraggingSheet ? 'none' : 'height 0.25s cubic-bezier(0.22, 1, 0.36, 1)',
-        }}
+      {/* Left-Side Sliding Trip & Alarm Panel */}
+      <aside
+        ref={panelRef}
+        className={`ya-left-panel ${isPanelOpen ? 'open' : 'collapsed'} ${hasTopBanner ? 'has-banner' : ''} ${isDraggingPanel ? 'dragging' : ''}`}
+        style={
+          dragTranslateX !== null
+            ? { transform: `translateX(${dragTranslateX}px)`, transition: 'none' }
+            : undefined
+        }
+        aria-label="Trip and alarm controls"
       >
-        <div
-          className="ya-sheet-handle-area"
-          onPointerDown={handleSheetPointerDown}
-          onPointerMove={handleSheetPointerMove}
-          onPointerUp={handleSheetPointerUp}
-          onPointerCancel={handleSheetPointerUp}
-          onClick={toggleSheetSnap}
-          role="button"
-          tabIndex={0}
-          aria-label="Toggle bottom panel"
-        >
-          <div className="ya-sheet-handle" />
-        </div>
+        <div className="ya-left-panel-inner">
+          <div className="ya-left-panel-header">
+            <span className="ya-left-panel-title">Trip &amp; Alarm Controls</span>
+          </div>
 
-        <div className="ya-bottom-sheet-content">
+          <div className="ya-left-panel-content">
           {(isRouting || isTrainCalculating) && (
             <div className="ya-routing-loader">
               <div className="ya-spinner ya-spinner-blue" />
@@ -618,59 +823,111 @@ export default function HomeScreen() {
               <div className="ya-route-title">Heading to:</div>
               <div className="ya-route-dest">{destName}</div>
 
-              {/* Multi-Modal Train Legs Breakdown */}
+              {/* Multi-Modal Strictly Typed Legs Breakdown */}
               {isTrainMode && trainLegs && trainLegs.length > 0 && (
                 <div className="ya-legs-container">
                   <div className="ya-active-leg-header">
-                    <div className="ya-active-leg-label">MULTI-MODAL TRIP</div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <div className="ya-active-leg-label">MULTI-MODAL TRIP</div>
+                      {cacheHit && <span className="ya-cache-hit-chip">⚡ Cached</span>}
+                    </div>
                     <div className="ya-active-leg-title">
                       Step {activeLegIndex + 1} of {trainLegs.length}: {trainLegs[activeLegIndex]?.title}
                     </div>
+                    {narrationSummary && (
+                      <div className="ya-narration-summary">{narrationSummary}</div>
+                    )}
                   </div>
+
+                  {missedStopInfo?.missed && (
+                    <button
+                      type="button"
+                      className="ya-missed-stop-btn"
+                      onClick={handleReverseRouteToMissed}
+                    >
+                      ↩ Missed {missedStopInfo.stationName}? Show Reverse Route
+                    </button>
+                  )}
 
                   {trainLegs.map((leg, idx) => {
                     const isCompleted = idx < activeLegIndex;
                     const isCurrent = idx === activeLegIndex;
-                    const isTrain = leg.type === 'train';
+                    const mod = String(leg.modality_class || (leg.type === 'train' ? 'MAINLINE_RAIL' : leg.type === 'walk' ? 'WALK' : 'ROAD')).toUpperCase();
+                    const isMetro = mod === 'METRO';
+                    const isWalk = mod === 'WALK';
+                    const isRail = mod === 'SUBURBAN_RAIL' || mod === 'MAINLINE_RAIL' || mod === 'RRTS';
+
+                    const badgeClass = isCompleted
+                      ? 'completed'
+                      : isMetro
+                        ? 'metro'
+                        : isRail
+                          ? 'rail'
+                          : isWalk
+                            ? 'walk'
+                            : 'road';
+                    const modeLabel = isMetro
+                      ? `Metro${leg.line_name ? ` · ${leg.line_name}` : ''}`
+                      : mod === 'SUBURBAN_RAIL'
+                        ? 'Local Train'
+                        : mod === 'RRTS'
+                          ? 'RRTS'
+                          : isRail
+                            ? 'Train'
+                            : isWalk
+                              ? 'Walk'
+                              : 'Road';
+                    const walkMeters = leg.baseline_distance_m != null
+                      ? Math.round(leg.baseline_distance_m)
+                      : Math.round(parseFloat(leg.distanceKm || 0) * 1000);
 
                     return (
                       <button
                         key={leg.id || idx}
                         type="button"
-                        className={`ya-leg-item ${isCurrent ? (isTrain ? 'current-train' : 'current-road') : ''}`}
+                        className={`ya-leg-item ${isCurrent ? `current-${badgeClass}` : ''}`}
                         onClick={() => setLeg(idx)}
                       >
                         <div
-                          className={`ya-leg-badge ${
-                            isCompleted
-                              ? 'completed'
-                              : isCurrent
-                                ? isTrain
-                                  ? 'current-train'
-                                  : 'current-road'
-                                : 'upcoming'
-                          }`}
+                          className={`ya-leg-badge ${badgeClass}`}
+                          style={isMetro && !isCompleted ? { background: leg.line_color || '#4F46E5', color: '#fff' } : undefined}
                         >
-                          {isCompleted ? '✓' : isTrain ? '🚆' : '🚗'}
+                          {isCompleted ? '✓' : isMetro ? 'M' : isRail ? '🚆' : isWalk ? '🚶' : '🚗'}
                         </div>
 
                         <div className="ya-leg-body">
                           <div className="ya-leg-row">
-                            <span
-                              className="ya-leg-title"
-                              style={isCurrent ? { color: isTrain ? '#EA580C' : '#2563EB', fontWeight: 700 } : undefined}
-                            >
-                              {leg.title}
-                            </span>
+                            <span className={`ya-leg-mode-pill ${badgeClass}`}>{modeLabel}</span>
                             <span className="ya-leg-time">{leg.timeStr}</span>
                           </div>
-                          <div className="ya-leg-subtitle">
-                            {leg.distanceKm} km {isCurrent ? '• Active' : isCompleted ? '• Done' : '• Next'}
+                          <div className="ya-leg-title">
+                            {leg.from_station_name && leg.to_station_name
+                              ? `${leg.from_station_name} → ${leg.to_station_name}`
+                              : leg.title}
                           </div>
+                          <div className="ya-leg-subtitle">
+                            {isWalk ? `${walkMeters} m (${leg.timeStr})` : `${leg.distanceKm} km`}
+                            {leg.stops_count ? ` • ${leg.stops_count} stops` : ''}
+                            {isCurrent ? ' • Active' : isCompleted ? ' • Done' : ' • Next'}
+                          </div>
+                          {(leg.from_gate || leg.to_gate) && (
+                            <div className="ya-leg-gate-note">
+                              🚪 {leg.from_gate ? `Exit: ${leg.from_gate}` : ''}{leg.from_gate && leg.to_gate ? ' · ' : ''}{leg.to_gate ? `Enter: ${leg.to_gate}` : ''}
+                            </div>
+                          )}
                         </div>
                       </button>
                     );
                   })}
+
+                  <label className="ya-polite-toggle-row">
+                    <span>🤫 Coach-Polite Alarm (subtle first 30s)</span>
+                    <input
+                      type="checkbox"
+                      checked={coachPoliteMode}
+                      onChange={(e) => setCoachPoliteMode(e.target.checked)}
+                    />
+                  </label>
                 </div>
               )}
 
@@ -698,8 +955,29 @@ export default function HomeScreen() {
               🆘 SOS
             </button>
           </div>
+          </div>
         </div>
-      </div>
+
+        {/* Right-edge tactile drag/toggle handle */}
+        <button
+          type="button"
+          className="ya-left-panel-handle"
+          onPointerDown={handlePanelPointerDown}
+          onPointerMove={handlePanelPointerMove}
+          onPointerUp={handlePanelPointerUp}
+          onPointerCancel={handlePanelPointerUp}
+          onKeyDown={handlePanelHandleKeyDown}
+          aria-expanded={isPanelOpen}
+          aria-label={isPanelOpen ? 'Collapse trip panel' : 'Expand trip panel'}
+          title={isPanelOpen ? 'Drag or click to collapse panel' : 'Drag or click to expand panel'}
+        >
+          <span className="ya-left-panel-grip" aria-hidden="true" />
+          <span className="ya-left-panel-chevron" aria-hidden="true">
+            {isPanelOpen ? '‹' : '›'}
+          </span>
+          <span className="ya-left-panel-grip" aria-hidden="true" />
+        </button>
+      </aside>
 
       {/* Overlays */}
       {showCountdown && (
@@ -716,10 +994,22 @@ export default function HomeScreen() {
         <AlarmOverlay
           destName={destName}
           alarmMinutes={alarmMinutes}
+          stageLabel={alarmOverlayMeta.stageLabel}
+          customMessage={alarmOverlayMeta.customMessage}
+          coachPolite={isTrainMode && coachPoliteMode}
+          isWalkGuidance={alarmOverlayMeta.isWalkGuidance}
+          exitGateNote={alarmOverlayMeta.exitGateNote}
+          missedStopInfo={missedStopInfo}
+          onReverseRoute={handleReverseRouteToMissed}
           onDismiss={() => {
             setShowAlarmOverlay(false);
-            setAlarmSet(false);
-            setAlarmTriggered(false);
+            if (isTrainMode && activeLegIndex < trainLegs.length - 1) {
+              // Auto-advance alarm readiness to the next leg in Multi-Leg Cascade
+              setAlarmTriggered(false);
+            } else {
+              setAlarmSet(false);
+              setAlarmTriggered(false);
+            }
           }}
         />
       )}

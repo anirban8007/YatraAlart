@@ -2,11 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { useGuardianRealtime } from '../hooks/useGuardianRealtime';
+import { useApp } from '../context/AppContext';
+import { getMapTileConfig } from '../utils/mapTiles';
 import PairingScreen from './PairingScreen';
 
-const MAPBOX_TOKEN = import.meta.env.VITE_MAPBOX_ACCESS_TOKEN || '';
-
 export default function GuardianDashboard() {
+  const { isDarkMode } = useApp();
   const {
     activeAlerts,
     pairedTravelers,
@@ -19,6 +20,7 @@ export default function GuardianDashboard() {
 
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
+  const tileLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
 
   const latestAlert = activeAlerts[0] || activeAlerts[activeAlerts.length - 1];
@@ -32,6 +34,7 @@ export default function GuardianDashboard() {
       if (mapRef.current) {
         mapRef.current.remove();
         mapRef.current = null;
+        tileLayerRef.current = null;
         markersLayerRef.current = null;
       }
       return undefined;
@@ -43,17 +46,8 @@ export default function GuardianDashboard() {
         zoom: 14,
       });
 
-      if (MAPBOX_TOKEN) {
-        L.tileLayer(
-          `https://api.mapbox.com/styles/v1/mapbox/streets-v12/tiles/{z}/{x}/{y}?access_token=${MAPBOX_TOKEN}`,
-          { tileSize: 512, zoomOffset: -1, maxZoom: 20, attribution: '© Mapbox © OpenStreetMap' }
-        ).addTo(map);
-      } else {
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-          maxZoom: 19,
-          attribution: '© OpenStreetMap contributors',
-        }).addTo(map);
-      }
+      const tileConfig = getMapTileConfig(isDarkMode);
+      tileLayerRef.current = L.tileLayer(tileConfig.url, tileConfig.options).addTo(map);
 
       markersLayerRef.current = L.layerGroup().addTo(map);
       mapRef.current = map;
@@ -79,7 +73,18 @@ export default function GuardianDashboard() {
     }
 
     return undefined;
-  }, [activeAlerts, hasCoords, latestAlert]);
+  }, [activeAlerts, hasCoords, latestAlert, isDarkMode]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const tileConfig = getMapTileConfig(isDarkMode);
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+    tileLayerRef.current = L.tileLayer(tileConfig.url, tileConfig.options).addTo(map);
+    tileLayerRef.current.bringToBack?.();
+  }, [isDarkMode]);
 
   useEffect(() => {
     return () => {

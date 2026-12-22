@@ -5,6 +5,7 @@ import { alertDialog } from '../context/AlertContext';
 import { distanceM } from '../utils/haversine.js';
 import { getJSON, setJSON, removeItem } from '../utils/storage.js';
 import { searchNearbyRailwayStations } from '../utils/api.js';
+import { locationService } from '../platform/platformAdapter';
 
 const CACHED_ROUTE_KEY = 'cached_route';
 const SAVED_PLACES_KEY = 'saved_favorite_places';
@@ -39,14 +40,12 @@ export default function StationsSavedScreen() {
       let lng = currentLng;
 
       if (!lat || !lng) {
-        if (navigator.geolocation) {
+        if (locationService.isSupported()) {
           try {
-            const loc = await new Promise((resolve, reject) => {
-              navigator.geolocation.getCurrentPosition(resolve, reject, {
-                enableHighAccuracy: false,
-                timeout: 12000,
-                maximumAge: 15000,
-              });
+            const loc = await locationService.getCurrentPosition({
+              enableHighAccuracy: false,
+              timeout: 12000,
+              maximumAge: 15000,
             });
             if (loc?.coords) {
               lat = loc.coords.latitude;
@@ -186,9 +185,9 @@ export default function StationsSavedScreen() {
 
   // Continuous GPS watcher while on Stations tab
   useEffect(() => {
-    if (activeTab !== 'stations' || !navigator.geolocation) return undefined;
+    if (activeTab !== 'stations' || !locationService.isSupported()) return undefined;
 
-    const watchId = navigator.geolocation.watchPosition(
+    const watchId = locationService.watchPosition(
       (loc) => {
         if (loc?.coords) {
           setCurrentLat?.(loc.coords.latitude);
@@ -199,7 +198,7 @@ export default function StationsSavedScreen() {
       { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
     );
 
-    return () => navigator.geolocation.clearWatch(watchId);
+    return () => locationService.clearWatch(watchId);
   }, [activeTab, setCurrentLat, setCurrentLng]);
 
   // Auto-refresh nearby stations every 90 seconds

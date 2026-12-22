@@ -1,6 +1,8 @@
+import { storageService } from '../platform/platformAdapter';
+
 export async function getItem(key, defaultValue = null) {
   try {
-    const value = window.localStorage.getItem(key);
+    const value = storageService.getItem(key);
     return value !== null ? value : defaultValue;
   } catch {
     return defaultValue;
@@ -9,7 +11,7 @@ export async function getItem(key, defaultValue = null) {
 
 export async function setItem(key, value) {
   try {
-    window.localStorage.setItem(key, String(value));
+    storageService.setItem(key, String(value));
   } catch (e) {
     console.warn('Storage write failed:', e);
   }
@@ -17,7 +19,7 @@ export async function setItem(key, value) {
 
 export async function getJSON(key, defaultValue = []) {
   try {
-    const value = window.localStorage.getItem(key);
+    const value = storageService.getItem(key);
     return value ? JSON.parse(value) : defaultValue;
   } catch {
     return defaultValue;
@@ -27,10 +29,10 @@ export async function getJSON(key, defaultValue = []) {
 export async function setJSON(key, value) {
   try {
     if (value === null || value === undefined) {
-      window.localStorage.removeItem(key);
+      storageService.removeItem(key);
       return;
     }
-    window.localStorage.setItem(key, JSON.stringify(value));
+    storageService.setItem(key, JSON.stringify(value));
   } catch (e) {
     console.warn('Storage write failed:', e);
   }
@@ -38,7 +40,7 @@ export async function setJSON(key, value) {
 
 export async function removeItem(key) {
   try {
-    window.localStorage.removeItem(key);
+    storageService.removeItem(key);
   } catch (e) {
     console.warn('Storage remove failed:', e);
   }

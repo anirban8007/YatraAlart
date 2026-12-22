@@ -1,11 +1,18 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useUser, useAuth } from '@clerk/clerk-react';
 import { ALARM_RINGTONES, DEFAULT_RINGTONE } from '../constants/ringtones.js';
 import { useApp } from '../context/AppContext';
 import { alertDialog } from '../context/AlertContext';
 import { getItem, removeItem, setItem, getJSON, setJSON } from '../utils/storage.js';
 import { supabase } from '../utils/api.js';
+import { alarmAudioService, storageService } from '../platform/platformAdapter';
+import {
+  getDpdpConsent,
+  withdrawConsentAndDeleteData,
+  checkInactivityErasureNotice,
+  isMinorProfile,
+} from '../utils/dpdpCompliance';
 
 export default function ProfileSettingsScreen() {
   const navigate = useNavigate();
@@ -81,7 +88,7 @@ export default function ProfileSettingsScreen() {
         onPress: async () => {
           try {
             await signOut();
-            try { window.sessionStorage.removeItem('yatra_guest_skipped'); } catch (_e) {}
+            try { storageService.removeSessionItem('yatra_guest_skipped'); } catch (_e) {}
             navigate('/login', { replace: true });
           } catch (e) {
             console.warn('Sign out error:', e);
@@ -112,7 +119,7 @@ export default function ProfileSettingsScreen() {
       audioRef.current.pause();
     }
 
-    const audio = new Audio(tone.url);
+    const audio = alarmAudioService.createPreviewAudio(tone.url);
     audio.onended = () => setPlayingId(null);
     audio.play().catch((err) => {
       console.warn('Audio preview error:', err);
@@ -501,6 +508,57 @@ export default function ProfileSettingsScreen() {
               <span className="ya-helpline-desc">Women Safety Powerline</span>
             </button>
           </div>
+        </div>
+
+        {/* 8. Privacy, Consent & Data Rights (India DPDP Rules 2025) */}
+        <div className="ya-card">
+          <div className="ya-card-title">🔒 Privacy &amp; DPDP Rules 2025</div>
+          <div className="ya-card-subtitle">
+            {(() => {
+              const c = getDpdpConsent();
+              const minor = isMinorProfile(userProfile);
+              const erasure = checkInactivityErasureNotice();
+              return (
+                <>
+                  Consent: <strong>{c ? `Active (${String(c.language || 'en').toUpperCase()})` : 'Not set'}</strong>
+                  {minor ? ' • Under-18 Minor Protection Active (no promos/analytics)' : ''}
+                  {erasure.noticeRequired ? ` • 48h erasure scheduled` : ''}
+                  <br />
+                  Completed trip GPS traces auto-purge; security access logs kept 1 year.
+                </>
+              );
+            })()}
+          </div>
+
+          <button
+            type="button"
+            className="ya-clear-all-btn"
+            style={{ marginTop: 12 }}
+            onClick={() =>
+              alertDialog(
+                'Withdraw Consent & Delete Data',
+                'This will withdraw your DPDP consent, erase all personal profile, emergency contact, and cached route data from this device, and queue server erasure within 48 hours.',
+                [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Delete My Data',
+                    style: 'destructive',
+                    onPress: async () => {
+                      await withdrawConsentAndDeleteData(clerkUser?.id || 'guest');
+                      setUserProfile({ name: null, gender: null });
+                      navigate('/login', { replace: true });
+                    },
+                  },
+                ]
+              )
+            }
+          >
+            Withdraw Consent &amp; Delete Account Data
+          </button>
+
+          <Link to="/worksafe" className="ya-ws-settings-link">
+            🏢 Open WorkSafe B2B HR Console →
+          </Link>
         </div>
 
         <div className="ya-footer">YatraAlert v1.0.0 • AI Multi-Modal Travel & Safety</div>

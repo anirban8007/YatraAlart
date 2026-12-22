@@ -1,29 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-
-const MAPBOX_TOKEN = import.meta.env.VITE_MAPBOX_ACCESS_TOKEN || '';
-
-function getTileConfig() {
-  if (MAPBOX_TOKEN) {
-    return {
-      url: `https://api.mapbox.com/styles/v1/mapbox/streets-v12/tiles/{z}/{x}/{y}?access_token=${MAPBOX_TOKEN}`,
-      options: {
-        tileSize: 512,
-        zoomOffset: -1,
-        maxZoom: 20,
-        attribution: '© Mapbox © OpenStreetMap',
-      },
-    };
-  }
-  return {
-    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-    options: {
-      maxZoom: 19,
-      attribution: '© OpenStreetMap contributors',
-    },
-  };
-}
+import { useApp } from '../context/AppContext';
+import { getMapTileConfig } from '../utils/mapTiles';
 
 export default function YatraMap({
   currentLat,
@@ -35,9 +14,12 @@ export default function YatraMap({
   originStation = null,
   destStation = null,
   activeLegIndex = 0,
+  leftPanelOpen = false,
 }) {
+  const { isDarkMode } = useApp();
   const containerRef = useRef(null);
   const mapRef = useRef(null);
+  const tileLayerRef = useRef(null);
   const userMarkerRef = useRef(null);
   const destMarkerRef = useRef(null);
   const originStationMarkerRef = useRef(null);
@@ -58,8 +40,8 @@ export default function YatraMap({
       zoomControl: false,
     });
 
-    const tileConfig = getTileConfig();
-    L.tileLayer(tileConfig.url, tileConfig.options).addTo(map);
+    const tileConfig = getMapTileConfig(isDarkMode);
+    tileLayerRef.current = L.tileLayer(tileConfig.url, tileConfig.options).addTo(map);
     L.control.zoom({ position: 'bottomright' }).addTo(map);
 
     routeLayerRef.current = L.layerGroup().addTo(map);
@@ -68,6 +50,7 @@ export default function YatraMap({
     return () => {
       map.remove();
       mapRef.current = null;
+      tileLayerRef.current = null;
       userMarkerRef.current = null;
       destMarkerRef.current = null;
       originStationMarkerRef.current = null;
@@ -77,6 +60,19 @@ export default function YatraMap({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Swap Light / Dark open-source map tiles smoothly without recreating map or losing markers
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const tileConfig = getMapTileConfig(isDarkMode);
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+    tileLayerRef.current = L.tileLayer(tileConfig.url, tileConfig.options).addTo(map);
+    tileLayerRef.current.bringToBack?.();
+  }, [isDarkMode]);
 
   // Update user location marker
   useEffect(() => {
@@ -176,7 +172,7 @@ export default function YatraMap({
     }
   }, [trainLegs, originStation, destStation]);
 
-  // Draw route polylines (standard road or multi-modal train legs)
+  // Draw route polylines (standard Road-only unchanged, or strictly typed multi-modal legs)
   useEffect(() => {
     const group = routeLayerRef.current;
     if (!group) return;
@@ -188,32 +184,87 @@ export default function YatraMap({
       trainLegs.forEach((leg, index) => {
         if (!leg.coords || leg.coords.length < 2) return;
         const latLngs = leg.coords.map((c) => [c.latitude, c.longitude]);
-        const isTrain = leg.type === 'train';
         const isActive = index === activeLegIndex;
+        const mod = String(
+          leg.modality_class || (leg.type === 'train' ? 'MAINLINE_RAIL' : leg.type === 'walk' ? 'WALK' : 'ROAD')
+        ).toUpperCase();
+        const midPoint = latLngs[Math.floor(latLngs.length / 2)];
 
-        if (isTrain) {
-          // Railway bed base
+        if (mod === 'METRO') {
+          const lineColor = leg.line_color || '#4F46E5';
           L.polyline(latLngs, {
-            color: '#7C2D12',
+            color: lineColor,
             weight: isActive ? 7 : 5,
-            opacity: 0.9,
+            opacity: isActive ? 0.96 : 0.72,
           }).addTo(group);
-          // Dashed orange track ties
+
+          const lineLabel = leg.line_name ? ` ${leg.line_name}` : '';
+          const stopsInfo = leg.stops_count ? ` (${leg.stops_count} stops)` : '';
+          const metroIcon = L.divIcon({
+            className: 'ya-mode-map-badge-wrap',
+            html: `<div class="ya-mode-map-badge metro" style="background:${lineColor}">M${leg.line_name ? `<span>${leg.line_name}</span>` : ''}</div>`,
+            iconSize: [null, 24],
+            iconAnchor: [14, 12],
+          });
+          L.marker(midPoint, { icon: metroIcon })
+            .addTo(group)
+            .bindPopup(`Metro${lineLabel}${stopsInfo}: ${leg.from_station_name || ''} → ${leg.to_station_name || ''}`);
+        } else if (mod === 'SUBURBAN_RAIL' || mod === 'MAINLINE_RAIL' || mod === 'RRTS') {
+          // Rail bed base
           L.polyline(latLngs, {
-            color: '#FB923C',
-            weight: isActive ? 5 : 3.5,
+            color: '#92400E',
+            weight: isActive ? 7 : 5,
+            opacity: isActive ? 0.92 : 0.68,
+          }).addTo(group);
+          // Dashed amber-orange ties (strictly distinct from Metro)
+          L.polyline(latLngs, {
+            color: '#F59E0B',
+            weight: isActive ? 4.5 : 3,
             dashArray: '8, 8',
             opacity: 1.0,
           }).addTo(group);
-        } else {
+
+          const railIcon = L.divIcon({
+            className: 'ya-mode-map-badge-wrap',
+            html: `<div class="ya-mode-map-badge rail">🚆<span>${mod === 'SUBURBAN_RAIL' ? 'Local' : mod === 'RRTS' ? 'RRTS' : 'Train'}</span></div>`,
+            iconSize: [null, 24],
+            iconAnchor: [24, 12],
+          });
+          L.marker(midPoint, { icon: railIcon })
+            .addTo(group)
+            .bindPopup(`${leg.line_name || mod.replace('_', ' ')}: ${leg.from_station_name || ''} → ${leg.to_station_name || ''}`);
+        } else if (mod === 'WALK') {
+          // Dotted teal footpath polyline
           L.polyline(latLngs, {
-            color: isActive ? '#2563EB' : '#64748B',
+            color: '#0D9488',
+            weight: isActive ? 5 : 4,
+            dashArray: '3, 7',
+            opacity: isActive ? 0.98 : 0.72,
+          }).addTo(group);
+
+          const meters = leg.baseline_distance_m != null ? Math.round(leg.baseline_distance_m) : Math.round(parseFloat(leg.distanceKm || 0) * 1000);
+          const mins = leg.durationMin || Math.max(1, Math.round((leg.baseline_duration_sec || 0) / 60));
+          const gateText = leg.from_gate ? ` · Exit ${leg.from_gate}` : '';
+          const walkIcon = L.divIcon({
+            className: 'ya-mode-map-badge-wrap',
+            html: `<div class="ya-mode-map-badge walk">🚶<span>${meters}m · ${mins}m</span></div>`,
+            iconSize: [null, 22],
+            iconAnchor: [28, 11],
+          });
+          L.marker(midPoint, { icon: walkIcon })
+            .addTo(group)
+            .bindPopup(`Walk ${meters} m (${mins} min)${gateText}`);
+        } else {
+          // ROAD leg — solid slate-blue polyline
+          L.polyline(latLngs, {
+            color: isActive ? '#3B6998' : '#64748B',
             weight: isActive ? 6 : 4,
-            opacity: isActive ? 0.9 : 0.6,
+            opacity: isActive ? 0.92 : 0.65,
           }).addTo(group);
         }
       });
     } else if (routeCoords && routeCoords.length > 1) {
+      // Road-only mode — 100% unchanged v1.0 style
       const latLngs = routeCoords.map((coord) => [coord.latitude, coord.longitude]);
       L.polyline(latLngs, {
         color: '#2563EB',
@@ -223,7 +274,7 @@ export default function YatraMap({
     }
   }, [routeCoords, trainLegs, activeLegIndex]);
 
-  // Re-fit bounds gently when a new destination is chosen
+  // Re-fit bounds gently when a new destination is chosen (offset for open left panel)
   const lastFittedDestRef = useRef(null);
   useEffect(() => {
     const map = mapRef.current;
@@ -232,20 +283,32 @@ export default function YatraMap({
       return;
     }
 
-    const key = `${destLat},${destLng}`;
+    const fitKey = `${destLat},${destLng}:${leftPanelOpen ? 'open' : 'closed'}`;
     if (currentLat && currentLng) {
-      if (lastFittedDestRef.current === `${key}:both`) return;
-      lastFittedDestRef.current = `${key}:both`;
+      if (lastFittedDestRef.current === `${fitKey}:both`) return;
+      lastFittedDestRef.current = `${fitKey}:both`;
+
+      const mapWidth = containerRef.current?.clientWidth || window.innerWidth || 1024;
+      const isDesktop = mapWidth >= 640;
+      const panelPad = leftPanelOpen && isDesktop
+        ? Math.min(420, Math.round(mapWidth * 0.48)) + 48
+        : 60;
+      const safeLeftPad = Math.min(panelPad, Math.floor(mapWidth * 0.56));
+
       const bounds = L.latLngBounds([
         [currentLat, currentLng],
         [destLat, destLng],
       ]);
-      map.fitBounds(bounds, { padding: [80, 80], maxZoom: 14 });
-    } else if (lastFittedDestRef.current !== `${key}:dest`) {
-      lastFittedDestRef.current = `${key}:dest`;
+      map.fitBounds(bounds, {
+        paddingTopLeft: [safeLeftPad, 145],
+        paddingBottomRight: [48, 48],
+        maxZoom: 14,
+      });
+    } else if (lastFittedDestRef.current !== `${fitKey}:dest`) {
+      lastFittedDestRef.current = `${fitKey}:dest`;
       map.setView([destLat, destLng], 13, { animate: true });
     }
-  }, [destLat, destLng, currentLat, currentLng]);
+  }, [destLat, destLng, currentLat, currentLng, leftPanelOpen]);
 
   return (
     <div className="ya-map-container">

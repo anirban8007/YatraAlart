@@ -1,6 +1,116 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { distanceM } from '../utils/haversine.js';
+import { fetchHybridTransitPlan } from '../utils/api.js';
 import { buildTrainRoute, formatDuration } from '../utils/trainRouting.js';
+import { MODALITY_CLASS } from '../shared/transitTaxonomy.js';
+
+const RAIL_AND_METRO = new Set([
+  MODALITY_CLASS.METRO,
+  MODALITY_CLASS.SUBURBAN_RAIL,
+  MODALITY_CLASS.MAINLINE_RAIL,
+  MODALITY_CLASS.RRTS,
+]);
+
+function interpolatePoints(startLat, startLng, endLat, endLng, count = 18) {
+  const points = [];
+  for (let i = 0; i <= count; i++) {
+    const f = i / count;
+    points.push({
+      latitude: startLat + (endLat - startLat) * f,
+      longitude: startLng + (endLng - startLng) * f,
+    });
+  }
+  return points;
+}
+
+function normalizeLegacyLeg(leg, idx, total) {
+  const isTrain = leg.type === 'train';
+  const distKm = parseFloat(leg.distanceKm || 0);
+  const distM = Math.round(distKm * 1000);
+  const durSec = Math.round((leg.durationMin || 0) * 60);
+
+  let modality_class = MODALITY_CLASS.ROAD;
+  if (isTrain) {
+    modality_class = MODALITY_CLASS.MAINLINE_RAIL;
+  } else if (idx === total - 1 && distM <= 1200 && distM > 0) {
+    modality_class = MODALITY_CLASS.WALK;
+  } else if (idx === 0 && distM <= 800 && distM > 0) {
+    modality_class = MODALITY_CLASS.WALK;
+  }
+
+  return {
+    ...leg,
+    order: idx + 1,
+    modality_class,
+    type: modality_class === MODALITY_CLASS.WALK ? 'walk' : isTrain ? 'train' : 'road',
+    from_station_name: leg.originStation?.name || leg.originName || null,
+    to_station_name: leg.destStation?.name || leg.station?.name || leg.destName || null,
+    line_name: isTrain ? (leg.line_name || 'Suburban / Mainline Rail') : null,
+    line_color: isTrain ? '#F59E0B' : null,
+    stops_count: isTrain ? Math.max(1, Math.round(distKm / 2.8)) : null,
+    from_gate: leg.from_gate || null,
+    to_gate: leg.to_gate || null,
+    baseline_distance_m: distM,
+    baseline_duration_sec: durSec,
+  };
+}
+
+function hydrateHybridLegs(apiLegs, originLat, originLng, destLat, destLng, fallbackOriginStation, fallbackDestStation) {
+  const count = apiLegs.length;
+  return apiLegs.map((leg, idx) => {
+    const mod = leg.modality_class || MODALITY_CLASS.MAINLINE_RAIL;
+    const distM = Number(leg.baseline_distance_m) || 0;
+    const durSec = Number(leg.baseline_duration_sec) || 0;
+    const durMin = Math.max(1, Math.round(durSec / 60));
+
+    // Estimate anchor coords cleanly when the API returns skeleton without full geometry
+    const startFrac = idx / count;
+    const endFrac = (idx + 1) / count;
+    const sLat = leg.from_lat ?? (idx === 0 ? originLat : fallbackOriginStation?.lat ?? originLat + (destLat - originLat) * startFrac);
+    const sLng = leg.from_lng ?? (idx === 0 ? originLng : fallbackOriginStation?.lng ?? originLng + (destLng - originLng) * startFrac);
+    const eLat = leg.to_lat ?? (idx === count - 1 ? destLat : fallbackDestStation?.lat ?? originLat + (destLat - originLat) * endFrac);
+    const eLng = leg.to_lng ?? (idx === count - 1 ? destLng : fallbackDestStation?.lng ?? originLng + (destLng - originLng) * endFrac);
+
+    const coords = Array.isArray(leg.coords) && leg.coords.length >= 2
+      ? leg.coords
+      : interpolatePoints(sLat, sLng, eLat, eLng, mod === MODALITY_CLASS.WALK ? 8 : 16);
+
+    const fromName = leg.from_station_name || (idx === 0 ? 'Current Location' : 'Origin');
+    const toName = leg.to_station_name || leg.to_name || (idx === count - 1 ? 'Destination' : 'Station');
+
+    return {
+      id: leg.id || `hybrid_leg_${idx + 1}_${mod.toLowerCase()}`,
+      order: leg.order || idx + 1,
+      modality_class: mod,
+      type: mod === MODALITY_CLASS.WALK ? 'walk' : mod === MODALITY_CLASS.ROAD ? 'road' : 'train',
+      title:
+        mod === MODALITY_CLASS.WALK
+          ? `${leg.from_gate ? `Exit ${leg.from_gate} · ` : ''}Walk to ${toName}`
+          : mod === MODALITY_CLASS.ROAD
+            ? `Drive / Auto to ${toName}`
+            : `${fromName} → ${toName}`,
+      originName: fromName,
+      destName: toName,
+      from_station_name: fromName,
+      to_station_name: toName,
+      from_station_id: leg.from_station_id || null,
+      to_station_id: leg.to_station_id || null,
+      line_name: leg.line_name || null,
+      line_color: leg.line_color || (mod === MODALITY_CLASS.METRO ? '#4F46E5' : null),
+      stops_count: leg.stops_count ?? null,
+      from_gate: leg.from_gate || null,
+      to_gate: leg.to_gate || null,
+      baseline_distance_m: distM,
+      baseline_duration_sec: durSec,
+      distanceKm: (distM / 1000).toFixed(1),
+      durationMin: durMin,
+      timeStr: formatDuration(durMin),
+      coords,
+      targetLat: eLat,
+      targetLng: eLng,
+    };
+  });
+}
 
 export function useTrainJourney({
   currentLat,
@@ -22,8 +132,18 @@ export function useTrainJourney({
   const [destStation, setDestStation] = useState(null);
   const [isCalculating, setIsCalculating] = useState(false);
   const [error, setError] = useState(null);
+  const [narrationSummary, setNarrationSummary] = useState(null);
+  const [cacheHit, setCacheHit] = useState(false);
+  const [routeSource, setRouteSource] = useState(null);
+  const [missedStopInfo, setMissedStopInfo] = useState(null);
 
   const routeDataRef = useRef(null);
+  const minDistToAlightingRef = useRef(Infinity);
+
+  const resetOvershoot = useCallback(() => {
+    minDistToAlightingRef.current = Infinity;
+    setMissedStopInfo(null);
+  }, []);
 
   const startTrainMode = useCallback(async (customDest = null) => {
     const targetDestLat = customDest?.lat ?? destLat;
@@ -38,7 +158,80 @@ export function useTrainJourney({
 
     setIsCalculating(true);
     setError(null);
+    resetOvershoot();
 
+    // 1. Try v2.0 Hybrid Neuro-Symbolic Multi-Modal Transit API first
+    try {
+      const hybrid = await fetchHybridTransitPlan({
+        originLat: currentLat,
+        originLng: currentLng,
+        destLat: targetDestLat,
+        destLng: targetDestLng,
+      });
+
+      if (hybrid?.status === 'SHORT_TRIP_GUARD') {
+        const msg = hybrid.reason || 'Short trip under 2.5 km. Direct Road mode recommended.';
+        setError(msg);
+        setIsCalculating(false);
+        return { ok: false, error: msg, shortTripGuard: true };
+      }
+
+      if (hybrid?.status === 'OK' && Array.isArray(hybrid.itinerary?.legs) && hybrid.itinerary.legs.length > 0) {
+        const hydratedLegs = hydrateHybridLegs(
+          hybrid.itinerary.legs,
+          currentLat,
+          currentLng,
+          targetDestLat,
+          targetDestLng,
+          null,
+          null
+        );
+        const totalDurMin = Math.max(1, Math.round((hybrid.itinerary.total_duration_sec || 0) / 60));
+        const totalDistKm = ((hybrid.itinerary.total_distance_m || 0) / 1000).toFixed(1);
+        const totalTimeStr = formatDuration(totalDurMin);
+        const combinedCoords = hydratedLegs.flatMap((l) => l.coords || []);
+
+        const firstTransit = hydratedLegs.find((l) => RAIL_AND_METRO.has(l.modality_class));
+        const oSt = firstTransit
+          ? {
+              name: firstTransit.from_station_name,
+              lat: firstTransit.coords?.[0]?.latitude ?? currentLat,
+              lng: firstTransit.coords?.[0]?.longitude ?? currentLng,
+              modality_class: firstTransit.modality_class,
+            }
+          : null;
+        const dSt = firstTransit
+          ? {
+              name: firstTransit.to_station_name,
+              lat: firstTransit.coords?.[firstTransit.coords.length - 1]?.latitude ?? targetDestLat,
+              lng: firstTransit.coords?.[firstTransit.coords.length - 1]?.longitude ?? targetDestLng,
+              modality_class: firstTransit.modality_class,
+            }
+          : null;
+
+        routeDataRef.current = { legs: hydratedLegs, originStation: oSt, destStation: dSt };
+        setLegs(hydratedLegs);
+        setOriginStation(oSt);
+        setDestStation(dSt);
+        setNarrationSummary(hybrid.itinerary.summary_narration || null);
+        setCacheHit(Boolean(hybrid.cache_hit));
+        setRouteSource(hybrid.cache_hit ? 'v2_h3_cache' : 'v2_hybrid_api');
+        setActiveLegIndex(0);
+        setIsTrainMode(true);
+
+        if (setCurrentDurationMin) setCurrentDurationMin(totalDurMin);
+        if (setRouteDistance) setRouteDistance(totalDistKm);
+        if (setRouteTime) setRouteTime(totalTimeStr);
+        if (setRouteCoords) setRouteCoords(combinedCoords);
+
+        setIsCalculating(false);
+        return { ok: true, error: null };
+      }
+    } catch (hybridErr) {
+      console.warn('Hybrid API unavailable, falling back to local Train+Road builder:', hybridErr);
+    }
+
+    // 2. Fallback: existing v1.0 deterministic Train+Road builder (strictly typed!)
     try {
       const result = await buildTrainRoute(
         currentLat,
@@ -48,10 +241,22 @@ export function useTrainJourney({
         targetDestName
       );
 
-      routeDataRef.current = result;
-      setLegs(result.legs);
-      setOriginStation(result.originStation);
-      setDestStation(result.destStation);
+      const typedLegs = result.legs.map((leg, idx) => normalizeLegacyLeg(leg, idx, result.legs.length));
+      const summary = typedLegs
+        .map((l, i) => {
+          if (l.modality_class === MODALITY_CLASS.WALK) return `${i + 1}. Walk ${l.distanceKm} km (${l.timeStr}) to ${l.to_station_name}`;
+          if (l.modality_class === MODALITY_CLASS.ROAD) return `${i + 1}. Auto/Cab ${l.distanceKm} km (${l.timeStr}) to ${l.to_station_name}`;
+          return `${i + 1}. Board Train to ${l.to_station_name} (${l.distanceKm} km, ${l.timeStr})`;
+        })
+        .join(' → ');
+
+      routeDataRef.current = { ...result, legs: typedLegs };
+      setLegs(typedLegs);
+      setOriginStation({ ...result.originStation, modality_class: MODALITY_CLASS.MAINLINE_RAIL });
+      setDestStation({ ...result.destStation, modality_class: MODALITY_CLASS.MAINLINE_RAIL });
+      setNarrationSummary(summary);
+      setCacheHit(false);
+      setRouteSource('v1_fallback');
       setActiveLegIndex(0);
       setIsTrainMode(true);
 
@@ -69,7 +274,7 @@ export function useTrainJourney({
       setIsCalculating(false);
       return { ok: false, error: msg };
     }
-  }, [currentLat, currentLng, destLat, destLng, destName, setCurrentDurationMin, setRouteDistance, setRouteTime, setRouteCoords]);
+  }, [currentLat, currentLng, destLat, destLng, destName, resetOvershoot, setCurrentDurationMin, setRouteDistance, setRouteTime, setRouteCoords]);
 
   const clearTrainMode = useCallback(() => {
     setIsTrainMode(false);
@@ -77,81 +282,117 @@ export function useTrainJourney({
     setLegs([]);
     setOriginStation(null);
     setDestStation(null);
+    setNarrationSummary(null);
+    setCacheHit(false);
+    setRouteSource(null);
     setError(null);
+    resetOvershoot();
     routeDataRef.current = null;
-  }, []);
+  }, [resetOvershoot]);
 
   const setLeg = useCallback((index) => {
     if (index >= 0 && index < legs.length) {
+      minDistToAlightingRef.current = Infinity;
+      setMissedStopInfo(null);
       setActiveLegIndex(index);
     }
   }, [legs.length]);
 
   const nextLeg = useCallback(() => {
+    minDistToAlightingRef.current = Infinity;
+    setMissedStopInfo(null);
     setActiveLegIndex((prev) => Math.min(prev + 1, legs.length - 1));
   }, [legs.length]);
 
+  // Automatic leg progression (350m origin / 450m destination station thresholds)
   useEffect(() => {
-    if (!isTrainMode || !currentLat || !currentLng || legs.length < 3) return;
+    if (!isTrainMode || !currentLat || !currentLng || legs.length < 2) return;
+    const activeLeg = legs[activeLegIndex];
+    if (!activeLeg) return;
+
+    const targetLat = activeLeg.targetLat ?? (activeLegIndex === 0 ? originStation?.lat : destStation?.lat);
+    const targetLng = activeLeg.targetLng ?? (activeLegIndex === 0 ? originStation?.lng : destStation?.lng);
 
     if (activeLegIndex === 0 && originStation) {
       const distToStation = distanceM(currentLat, currentLng, originStation.lat, originStation.lng);
       if (distToStation <= 350 || isTrainJourneyDetected) {
+        minDistToAlightingRef.current = Infinity;
         setActiveLegIndex(1);
       }
+      return;
     }
 
-    if (activeLegIndex === 1 && destStation) {
-      const distToDestStation = distanceM(currentLat, currentLng, destStation.lat, destStation.lng);
-      if (distToDestStation <= 450) {
-        setActiveLegIndex(2);
+    if (RAIL_AND_METRO.has(activeLeg.modality_class) && targetLat != null && targetLng != null) {
+      const distToAlighting = distanceM(currentLat, currentLng, targetLat, targetLng);
+
+      if (distToAlighting < minDistToAlightingRef.current) {
+        minDistToAlightingRef.current = distToAlighting;
+      }
+
+      // Advance cleanly when within 450m of destination station
+      if (distToAlighting <= 450 && activeLegIndex < legs.length - 1) {
+        minDistToAlightingRef.current = Infinity;
+        setMissedStopInfo(null);
+        setActiveLegIndex(activeLegIndex + 1);
+        return;
+      }
+
+      // Overshoot / Missed-Stop Detection (> 1 km past closest approach <= 1.5 km)
+      if (
+        minDistToAlightingRef.current <= 1500 &&
+        distToAlighting - minDistToAlightingRef.current > 1000
+      ) {
+        setMissedStopInfo({
+          missed: true,
+          stationName: activeLeg.to_station_name || destStation?.name || 'your station',
+          lat: targetLat,
+          lng: targetLng,
+          overshootM: Math.round(distToAlighting - minDistToAlightingRef.current),
+        });
       }
     }
-  }, [isTrainMode, currentLat, currentLng, activeLegIndex, originStation, destStation, isTrainJourneyDetected, legs.length]);
+  }, [isTrainMode, currentLat, currentLng, activeLegIndex, originStation, destStation, isTrainJourneyDetected, legs]);
 
+  // Live remaining ETA updates across active + upcoming legs
   useEffect(() => {
-    if (!isTrainMode || !currentLat || !currentLng || legs.length < 3) return;
+    if (!isTrainMode || !currentLat || !currentLng || legs.length === 0) return;
     if (!routeDataRef.current) return;
 
-    const leg2 = legs[1];
-    const leg3 = legs[2];
+    const activeLeg = legs[activeLegIndex];
+    if (!activeLeg) return;
 
-    let remainingMin = 0;
-    let remainingKm = 0;
+    const targetLat = activeLeg.targetLat ?? (activeLegIndex === 0 ? originStation?.lat : activeLegIndex === legs.length - 1 ? destLat : destStation?.lat);
+    const targetLng = activeLeg.targetLng ?? (activeLegIndex === 0 ? originStation?.lng : activeLegIndex === legs.length - 1 ? destLng : destStation?.lng);
 
-    if (activeLegIndex === 0 && originStation) {
-      const d1M = distanceM(currentLat, currentLng, originStation.lat, originStation.lng);
-      const d1Km = d1M / 1000;
-      const roadSpeed = Math.max(avgSpeed || 0, 25);
-      const d1Min = Math.round((d1Km / roadSpeed) * 60);
+    if (targetLat == null || targetLng == null) return;
 
-      remainingKm = d1Km + parseFloat(leg2.distanceKm || 0) + parseFloat(leg3.distanceKm || 0);
-      remainingMin = d1Min + (leg2.durationMin || 0) + (leg3.durationMin || 0);
-    } else if (activeLegIndex === 1 && destStation) {
-      const dTrainM = distanceM(currentLat, currentLng, destStation.lat, destStation.lng);
-      const dTrainKm = (dTrainM / 1000) * 1.2;
-      const trainSpeed = 60;
-      const dTrainMin = Math.max(3, Math.round((dTrainKm / trainSpeed) * 60));
+    const dActiveM = distanceM(currentLat, currentLng, targetLat, targetLng);
+    const dActiveKm = dActiveM / 1000;
+    const isWalk = activeLeg.modality_class === MODALITY_CLASS.WALK;
+    const isRail = RAIL_AND_METRO.has(activeLeg.modality_class);
 
-      remainingKm = dTrainKm + parseFloat(leg3.distanceKm || 0);
-      remainingMin = dTrainMin + (leg3.durationMin || 0);
-    } else if (activeLegIndex === 2 && destLat && destLng) {
-      const d3M = distanceM(currentLat, currentLng, destLat, destLng);
-      const d3Km = d3M / 1000;
-      const roadSpeed = Math.max(avgSpeed || 0, 25);
-      const d3Min = Math.round((d3Km / roadSpeed) * 60);
+    const speedKmh = isWalk
+      ? 4.5
+      : isRail
+        ? (activeLeg.modality_class === MODALITY_CLASS.METRO ? 34 : 60)
+        : Math.max(avgSpeed || 0, 25);
 
-      remainingKm = d3Km;
-      remainingMin = d3Min;
+    const activeMin = Math.max(1, Math.round(((dActiveKm * (isRail ? 1.2 : 1.0)) / speedKmh) * 60));
+
+    let futureKm = 0;
+    let futureMin = 0;
+    for (let i = activeLegIndex + 1; i < legs.length; i++) {
+      futureKm += parseFloat(legs[i].distanceKm || 0);
+      futureMin += legs[i].durationMin || 0;
     }
 
-    if (remainingMin > 0) {
-      const timeStr = formatDuration(remainingMin);
-      const distStr = remainingKm.toFixed(1);
+    const totalKm = dActiveKm + futureKm;
+    const totalMin = activeMin + futureMin;
 
-      if (setCurrentDurationMin) setCurrentDurationMin(remainingMin);
-      if (setRouteDistance) setRouteDistance(distStr);
-      if (setRouteTime) setRouteTime(timeStr);
+    if (totalMin > 0) {
+      if (setCurrentDurationMin) setCurrentDurationMin(totalMin);
+      if (setRouteDistance) setRouteDistance(totalKm.toFixed(1));
+      if (setRouteTime) setRouteTime(formatDuration(totalMin));
     }
   }, [isTrainMode, currentLat, currentLng, activeLegIndex, originStation, destStation, destLat, destLng, avgSpeed, legs, setCurrentDurationMin, setRouteDistance, setRouteTime]);
 
@@ -159,10 +400,16 @@ export function useTrainJourney({
     isTrainMode,
     activeLegIndex,
     legs,
+    activeLeg: legs[activeLegIndex] || null,
     originStation,
     destStation,
     isCalculating,
     error,
+    narrationSummary,
+    cacheHit,
+    routeSource,
+    missedStopInfo,
+    clearMissedStop: () => setMissedStopInfo(null),
     startTrainMode,
     clearTrainMode,
     setLeg,

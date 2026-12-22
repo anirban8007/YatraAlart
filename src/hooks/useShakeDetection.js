@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { alarmAudioService } from '../platform/platformAdapter';
 
 let shakeConfig = {
   motionThreshold: 13.0, // m/s^2 for browser DeviceMotionEvent
@@ -77,9 +78,7 @@ export const useShakeDetection = (onTriggerSos, enabled = true) => {
       if (pattern === 'LEFT-RIGHT-LEFT' || pattern === 'RIGHT-LEFT-RIGHT') {
         patternRef.current = [];
         cooldownUntilRef.current = now + shakeConfig.cooldownMs;
-        if (navigator.vibrate) {
-          try { navigator.vibrate([300, 100, 300]); } catch (_e) {}
-        }
+        alarmAudioService.vibrate([300, 100, 300]);
         if (callbackRef.current) {
           callbackRef.current();
         }

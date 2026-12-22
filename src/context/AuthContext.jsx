@@ -1,6 +1,7 @@
 import React, { createContext, useState, useContext, useEffect } from 'react';
 import { useAuth as useClerkAuth, useUser as useClerkUser } from '@clerk/clerk-react';
 import { onAuthStateChange, getCurrentUser, getCurrentSession } from '../utils/auth';
+import { storageService } from '../platform/platformAdapter';
 
 const AuthContext = createContext(null);
 
@@ -14,7 +15,7 @@ export function AuthProvider({ children }) {
   const [error, setError] = useState(null);
   const [hasSkipped, setHasSkipped] = useState(() => {
     try {
-      return window.sessionStorage.getItem('yatra_guest_skipped') === 'true';
+      return storageService.getSessionItem('yatra_guest_skipped') === 'true';
     } catch (_e) {
       return false;
     }
@@ -54,7 +55,7 @@ export function AuthProvider({ children }) {
   const skipLogin = () => {
     setHasSkipped(true);
     try {
-      window.sessionStorage.setItem('yatra_guest_skipped', 'true');
+      storageService.setSessionItem('yatra_guest_skipped', 'true');
     } catch (_e) {
       // ignore
     }

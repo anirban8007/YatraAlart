@@ -1,24 +1,17 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { supabase, isSupabaseConfigured } from '../utils/api';
 import { useRole } from '../context/RoleContext';
+import { notificationService, alarmAudioService } from '../platform/platformAdapter';
 
 function triggerEmergencyNotification(alert) {
-  try {
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
-      new Notification('🚨 EMERGENCY SOS ALERT!', {
-        body: `A paired traveler has triggered an SOS!\nLive GPS: ${alert.latitude.toFixed(5)}, ${alert.longitude.toFixed(5)}`,
-        icon: '/images/icon.png',
-        tag: `sos-${alert.id}`,
-        requireInteraction: true,
-      });
-    }
+  notificationService.show('🚨 EMERGENCY SOS ALERT!', {
+    body: `A paired traveler has triggered an SOS!\nLive GPS: ${alert.latitude.toFixed(5)}, ${alert.longitude.toFixed(5)}`,
+    icon: '/images/icon.png',
+    tag: `sos-${alert.id}`,
+    requireInteraction: true,
+  });
 
-    if (navigator.vibrate) {
-      try { navigator.vibrate([500, 250, 500, 250, 500]); } catch (_e) {}
-    }
-  } catch (err) {
-    console.warn('Error triggering SOS notification popup:', err);
-  }
+  alarmAudioService.vibrate([500, 250, 500, 250, 500]);
 }
 
 export function useGuardianRealtime() {
@@ -27,23 +20,16 @@ export function useGuardianRealtime() {
   const [pairedTravelers, setPairedTravelers] = useState([]);
   const [syncError, setSyncError] = useState(null);
   const [notificationPermission, setNotificationPermission] = useState(
-    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+    notificationService.getPermission()
   );
 
   const notifiedAlertIdsRef = useRef(new Set());
   const monitoredIdsRef = useRef(new Set());
 
   const requestNotificationPermission = useCallback(async () => {
-    try {
-      if (typeof window !== 'undefined' && 'Notification' in window) {
-        const result = await Notification.requestPermission();
-        setNotificationPermission(result);
-        return result;
-      }
-    } catch (err) {
-      console.warn('Notification permission check failed:', err);
-    }
-    return 'unsupported';
+    const result = await notificationService.requestPermission();
+    setNotificationPermission(result);
+    return result;
   }, []);
 
   const resolveAlert = async (alertId) => {

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { locationService } from '../platform/platformAdapter';
 
 export const useGpsTracking = (onLocationUpdate) => {
   const onLocationUpdateRef = useRef(onLocationUpdate);
@@ -15,14 +16,14 @@ export const useGpsTracking = (onLocationUpdate) => {
   };
 
   useEffect(() => {
-    if (!navigator.geolocation) {
+    if (!locationService.isSupported()) {
       setGpsStatus('unsupported');
       setGpsError('Geolocation is not supported by this browser.');
       console.warn('Geolocation API is not supported by this browser.');
       return undefined;
     }
 
-    const watchId = navigator.geolocation.watchPosition(
+    const watchId = locationService.watchPosition(
       (position) => {
         setGpsStatus('active');
         setGpsError(null);
@@ -56,7 +57,7 @@ export const useGpsTracking = (onLocationUpdate) => {
     );
 
     return () => {
-      navigator.geolocation.clearWatch(watchId);
+      locationService.clearWatch(watchId);
     };
   }, [retryTick]);
 

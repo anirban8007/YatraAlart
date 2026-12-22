@@ -1,4 +1,6 @@
 import { createClient } from '@supabase/supabase-js';
+import { storageService } from '../platform/platformAdapter';
+import { recordTelemetry } from '../shared/telemetry.js';
 
 // Read backend configuration from Vite environment variables.
 // Never embed a Supabase service_role JWT in frontend code — always use the public anon key.
@@ -7,10 +9,7 @@ const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
 export const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
-const safeStorage =
-  typeof window !== 'undefined' && window.localStorage
-    ? window.localStorage
-    : undefined;
+const safeStorage = storageService.getLocalStorageRef();
 
 // Use a placeholder anon key only when unconfigured so the UI boots cleanly
 // and surfaces an actionable error on database calls instead of crashing at import time.
@@ -36,6 +35,8 @@ function assertSupabaseConfigured() {
 }
 
 const OLA_API_KEY = import.meta.env.VITE_OLA_API_KEY || '';
+const OSRM_BASE_URL = (import.meta.env.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org').replace(/\/$/, '');
+const VALHALLA_BASE_URL = (import.meta.env.VITE_VALHALLA_BASE_URL || '').replace(/\/$/, '');
 
 function decodePolyline(encoded) {
   const points = [];
@@ -104,8 +105,101 @@ function parseOlaDirections(data) {
   };
 }
 
-export async function getDirections(origLat, origLng, destLat, destLng) {
-  // 1. Direct Ola Maps Directions API Call (when configured)
+function formatTimeStr(durationMin) {
+  return durationMin >= 60
+    ? `${Math.floor(durationMin / 60)}h ${durationMin % 60}min`
+    : `${durationMin} min`;
+}
+
+/**
+ * Cost-optimized Hybrid Road/Walk Routing Priority:
+ *   1. Self-hosted / configured Valhalla (if VITE_VALHALLA_BASE_URL is set)
+ *   2. Open / self-hosted OSRM (default: https://router.project-osrm.org)
+ *   3. Optional Ola Maps fallback (VITE_OLA_API_KEY — Indian data residency)
+ */
+export async function getDirections(origLat, origLng, destLat, destLng, mode = 'driving') {
+  const isWalk = mode === 'walking' || mode === 'foot' || mode === 'pedestrian';
+
+  // 1. Optional Valhalla primary (when configured)
+  if (VALHALLA_BASE_URL) {
+    try {
+      const costing = isWalk ? 'pedestrian' : 'auto';
+      const valUrl = `${VALHALLA_BASE_URL}/route`;
+      const res = await fetch(valUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          locations: [
+            { lat: origLat, lon: origLng },
+            { lat: destLat, lon: destLng },
+          ],
+          costing,
+          directions_options: { units: 'kilometers' },
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const summary = data?.trip?.summary;
+        const shape = data?.trip?.legs?.[0]?.shape;
+        if (summary && shape) {
+          // Valhalla encodes polyline with precision 1e6
+          const coords = [];
+          let index = 0;
+          let lat = 0;
+          let lng = 0;
+          while (index < shape.length) {
+            let b; let shift = 0; let result = 0;
+            do { b = shape.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+            lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+            shift = 0; result = 0;
+            do { b = shape.charCodeAt(index++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+            lng += (result & 1) ? ~(result >> 1) : (result >> 1);
+            coords.push([lng / 1e6, lat / 1e6]);
+          }
+          const distance_km = Number(summary.length || 0).toFixed(1);
+          const duration_min = Math.round((summary.time || 0) / 60);
+          recordTelemetry('open_routing_success', { provider: 'valhalla', mode });
+          return {
+            distance_km,
+            time_str: formatTimeStr(duration_min),
+            duration_min,
+            geometry: { type: 'LineString', coordinates: coords },
+            source: 'valhalla',
+          };
+        }
+      }
+    } catch (e) {
+      console.warn('Valhalla routing failed, trying OSRM:', e);
+    }
+  }
+
+  // 2. Primary Open-Source Engine: OSRM (self-hosted or public open instance)
+  try {
+    const profile = isWalk ? 'foot' : 'driving';
+    const osrmUrl = `${OSRM_BASE_URL}/route/v1/${profile}/${origLng},${origLat};${destLng},${destLat}?overview=full&geometries=geojson`;
+    const res = await fetch(osrmUrl);
+    if (res.ok) {
+      const data = await res.json();
+      if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
+        const route = data.routes[0];
+        const distance_km = (route.distance / 1000).toFixed(1);
+        const duration_min = Math.round(route.duration / 60);
+        recordTelemetry('open_routing_success', { provider: 'osrm', mode: profile });
+
+        return {
+          distance_km,
+          time_str: formatTimeStr(duration_min),
+          duration_min,
+          geometry: route.geometry,
+          source: 'osrm',
+        };
+      }
+    }
+  } catch (e) {
+    console.warn('OSRM primary routing failed, trying optional Ola fallback:', e);
+  }
+
+  // 3. Optional Secondary Fallback: Ola Maps (Indian data residency when key configured)
   if (OLA_API_KEY) {
     try {
       const olaUrl = `https://api.olamaps.io/routing/v1/directions?origin=${origLat},${origLng}&destination=${destLat},${destLng}&api_key=${OLA_API_KEY}`;
@@ -116,47 +210,30 @@ export async function getDirections(origLat, origLng, destLat, destLng) {
 
       if (res.ok) {
         const parsed = parseOlaDirections(await res.json());
-        if (parsed) return parsed;
+        if (parsed) {
+          recordTelemetry('external_api_fallback', { provider: 'olamaps_directions', mode });
+          return parsed;
+        }
       } else {
         const getRes = await fetch(olaUrl);
         if (getRes.ok) {
           const parsed = parseOlaDirections(await getRes.json());
-          if (parsed) return parsed;
+          if (parsed) {
+            recordTelemetry('external_api_fallback', { provider: 'olamaps_directions', mode });
+            return parsed;
+          }
         }
       }
     } catch (e) {
-      console.warn('Direct Ola Maps directions failed, trying OSRM fallback:', e);
+      console.warn('Optional Ola Maps directions fallback failed:', e);
     }
   }
 
-  // 2. Fallback: OSRM Routing Engine
-  try {
-    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${origLng},${origLat};${destLng},${destLat}?overview=full&geometries=geojson`;
-    const res = await fetch(osrmUrl);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.code === 'Ok' && data.routes && data.routes.length > 0) {
-        const route = data.routes[0];
-        const distance_km = (route.distance / 1000).toFixed(1);
-        const duration_min = Math.round(route.duration / 60);
-        const time_str = duration_min >= 60
-          ? `${Math.floor(duration_min / 60)}h ${duration_min % 60}min`
-          : `${duration_min} min`;
+  throw new Error('Could not fetch route from OSRM/Valhalla or Ola Maps fallback.');
+}
 
-        return {
-          distance_km,
-          time_str,
-          duration_min,
-          geometry: route.geometry,
-          source: 'osrm',
-        };
-      }
-    }
-  } catch (e) {
-    console.error('OSRM fallback failed:', e);
-  }
-
-  throw new Error('Could not fetch route from Ola Maps or OSRM fallback.');
+export async function getWalkDirections(origLat, origLng, destLat, destLng) {
+  return getDirections(origLat, origLng, destLat, destLng, 'walking');
 }
 
 export async function sendSos(lat, lng, travelerId) {
@@ -370,26 +447,45 @@ function parseOlaSuggestions(data) {
   }).filter(Boolean);
 }
 
+async function searchLocalTransitIndex(query, limit = 5) {
+  if (!isSupabaseConfigured || !query || query.trim().length < 2) return [];
+  try {
+    const clean = query.trim().replace(/[%,]/g, '');
+    const { data, error } = await supabase
+      .from('transit_stations')
+      .select('station_id, name, city, latitude, longitude, modality_class')
+      .ilike('name', `%${clean}%`)
+      .eq('is_verified', true)
+      .limit(limit);
+
+    if (error || !Array.isArray(data) || data.length === 0) return [];
+    recordTelemetry('local_station_index_hit', { provider: 'supabase_transit_stations', count: data.length });
+    return data.map((s) => ({
+      station_id: s.station_id,
+      modality_class: s.modality_class,
+      label: [s.name, s.modality_class === 'METRO' ? 'Metro' : s.modality_class.replace('_', ' '), s.city]
+        .filter(Boolean)
+        .join(', '),
+      lat: Number(s.latitude),
+      lng: Number(s.longitude),
+      icon: 'train',
+      source: 'local_station_index',
+    }));
+  } catch (_e) {
+    return [];
+  }
+}
+
 export async function getSuggestions(query, lat, lng) {
   const encQuery = encodeURIComponent(query);
 
-  // Tier 0: Ola Maps Autocomplete (when configured)
-  if (OLA_API_KEY) {
-    try {
-      let olaUrl = `https://api.olamaps.io/places/v1/autocomplete?input=${encQuery}&api_key=${OLA_API_KEY}`;
-      if (lat && lng) olaUrl += `&location=${lat},${lng}`;
-
-      const res = await fetch(olaUrl);
-      if (res.ok) {
-        const results = parseOlaSuggestions(await res.json());
-        if (results.length > 0) return results;
-      }
-    } catch (e) {
-      console.warn('Tier 0 (Ola Maps) failed, falling back:', e);
-    }
+  // Tier 0: Local Bharatlas / India_GTFS station index FIRST (zero external API cost)
+  const localMatches = await searchLocalTransitIndex(query, 5);
+  if (localMatches.length >= 5) {
+    return localMatches;
   }
 
-  // Tier 1: Photon
+  // Tier 1: Open Photon geocoder
   try {
     let photonUrl = `https://photon.komoot.io/api/?q=${encQuery}&limit=8&lang=en`;
     if (lat && lng) photonUrl += `&lat=${lat}&lon=${lng}`;
@@ -398,7 +494,7 @@ export async function getSuggestions(query, lat, lng) {
     if (res.ok) {
       const data = await res.json();
       if (data?.features && data.features.length > 0) {
-        return data.features.map((f) => {
+        const photonResults = data.features.map((f) => {
           const props = f.properties;
           const coords = f.geometry.coordinates;
           const parts = [props.name, props.district, props.state, props.country].filter(Boolean);
@@ -411,20 +507,42 @@ export async function getSuggestions(query, lat, lng) {
             icon: isTrain ? 'train' : 'place',
           };
         });
+        recordTelemetry('open_routing_success', { provider: 'photon_search', count: photonResults.length });
+        return [...localMatches, ...photonResults].slice(0, 8);
       }
     }
   } catch (e) {
     console.warn('Tier 1 (Photon) failed:', e);
   }
 
-  // Tier 2: Nominatim Global (fallback — may return 403 in browsers due to OSM policy)
+  // Tier 2: Optional Ola Maps Autocomplete (Indian data residency when key configured)
+  if (OLA_API_KEY) {
+    try {
+      let olaUrl = `https://api.olamaps.io/places/v1/autocomplete?input=${encQuery}&api_key=${OLA_API_KEY}`;
+      if (lat && lng) olaUrl += `&location=${lat},${lng}`;
+
+      const res = await fetch(olaUrl);
+      if (res.ok) {
+        const results = parseOlaSuggestions(await res.json());
+        if (results.length > 0) {
+          recordTelemetry('external_api_fallback', { provider: 'olamaps_autocomplete', count: results.length });
+          return [...localMatches, ...results].slice(0, 8);
+        }
+      }
+    } catch (e) {
+      console.warn('Tier 2 (Ola Maps) failed, falling back:', e);
+    }
+  }
+
+  // Tier 3: Nominatim Global fallback (may return 403 in browsers due to OSM policy)
   try {
     const nomUrl = `https://nominatim.openstreetmap.org/search?q=${encQuery}&format=json&limit=8&countrycodes=in`;
     const res = await fetch(nomUrl);
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data) && data.length > 0) {
-        return data.map((d) => {
+        recordTelemetry('external_api_fallback', { provider: 'nominatim_search', count: data.length });
+        const nomResults = data.map((d) => {
           const isTrain = d.type === 'station' || d.type === 'halt';
           return {
             label: d.display_name,
@@ -433,39 +551,30 @@ export async function getSuggestions(query, lat, lng) {
             icon: isTrain ? 'train' : 'place',
           };
         });
+        return [...localMatches, ...nomResults].slice(0, 8);
       }
     }
   } catch (e) {
-    console.warn('Tier 2 (Nominatim) failed:', e);
+    console.warn('Tier 3 (Nominatim) failed:', e);
   }
 
-  return [];
+  return localMatches;
 }
 
 export async function geocode(query) {
-  const fullQuery = `${query}, India`;
-
-  // Tier 0: Ola Maps Autocomplete (browser-safe, CORS enabled)
-  if (OLA_API_KEY) {
-    try {
-      const url = `https://api.olamaps.io/places/v1/autocomplete?input=${encodeURIComponent(fullQuery)}&api_key=${OLA_API_KEY}`;
-      const res = await fetch(url);
-      if (res.ok) {
-        const results = parseOlaSuggestions(await res.json());
-        if (results.length > 0) {
-          return {
-            label: results[0].label,
-            lat: results[0].lat,
-            lng: results[0].lng,
-          };
-        }
-      }
-    } catch (e) {
-      console.warn('Ola geocode failed, trying Photon:', e);
-    }
+  // Tier 0: Local Bharatlas / India_GTFS station index FIRST
+  const local = await searchLocalTransitIndex(query, 1);
+  if (local.length > 0) {
+    return {
+      label: local[0].label,
+      lat: local[0].lat,
+      lng: local[0].lng,
+    };
   }
 
-  // Tier 1: Photon (browser-safe, CORS enabled)
+  const fullQuery = `${query}, India`;
+
+  // Tier 1: Open Photon geocoder (browser-safe, zero paid cost)
   try {
     const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(fullQuery)}&limit=1&lang=en`;
     const res = await fetch(url);
@@ -475,6 +584,7 @@ export async function geocode(query) {
       if (f?.geometry?.coordinates) {
         const props = f.properties || {};
         const parts = [props.name, props.city, props.state, props.country].filter(Boolean);
+        recordTelemetry('open_routing_success', { provider: 'photon_geocode' });
         return {
           label: parts.join(', ') || query,
           lat: f.geometry.coordinates[1],
@@ -483,7 +593,28 @@ export async function geocode(query) {
       }
     }
   } catch (e) {
-    console.warn('Photon geocode failed, trying Nominatim:', e);
+    console.warn('Photon geocode failed, trying optional Ola/Nominatim:', e);
+  }
+
+  // Tier 2: Optional Ola Maps Autocomplete fallback
+  if (OLA_API_KEY) {
+    try {
+      const url = `https://api.olamaps.io/places/v1/autocomplete?input=${encodeURIComponent(fullQuery)}&api_key=${OLA_API_KEY}`;
+      const res = await fetch(url);
+      if (res.ok) {
+        const results = parseOlaSuggestions(await res.json());
+        if (results.length > 0) {
+          recordTelemetry('external_api_fallback', { provider: 'olamaps_geocode' });
+          return {
+            label: results[0].label,
+            lat: results[0].lat,
+            lng: results[0].lng,
+          };
+        }
+      }
+    } catch (e) {
+      console.warn('Ola geocode fallback failed:', e);
+    }
   }
 
   // Tier 2: Nominatim fallback
@@ -519,4 +650,36 @@ export async function verifySosCode(code) {
   });
   if (error) return { error: error.message };
   return data;
+}
+
+// ── v2.0 Hybrid Neuro-Symbolic Multi-Modal Transit API ─────────
+
+export async function fetchHybridTransitPlan({ originLat, originLng, destLat, destLng, gtfsVersion }) {
+  if (!isSupabaseConfigured) return null;
+  try {
+    const { data, error } = await supabase.functions.invoke('transit-hybrid', {
+      body: {
+        originLat,
+        originLng,
+        destLat,
+        destLng,
+        ...(gtfsVersion ? { gtfsVersion } : {}),
+      },
+    });
+    if (error || !data) {
+      if (error) console.warn('transit-hybrid API warning:', error.message);
+      return null;
+    }
+    if (data.cache_hit) {
+      recordTelemetry('corridor_cache_hit', { provider: 'transit_hybrid_edge' });
+    } else if (data.meta?.usedPaidRouting) {
+      recordTelemetry('external_api_fallback', { provider: 'google_routes_transit' });
+    } else if (data.status === 'OK') {
+      recordTelemetry('open_routing_success', { provider: 'local_gtfs_or_otp2' });
+    }
+    return data;
+  } catch (err) {
+    console.warn('transit-hybrid invocation failed:', err.message || err);
+    return null;
+  }
 }

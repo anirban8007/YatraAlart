@@ -1,5 +1,6 @@
 import React, { createContext, useState, useContext, useEffect } from 'react';
 import { ALARM_RINGTONES, DEFAULT_RINGTONE } from '../constants/ringtones.js';
+import { storageService } from '../platform/platformAdapter';
 
 const AppContext = createContext();
 
@@ -32,11 +33,11 @@ export function AppProvider({ children }) {
   // Load persisted theme and ringtone preferences on startup
   useEffect(() => {
     try {
-      const storedTheme = window.localStorage.getItem('pref_theme_mode');
+      const storedTheme = storageService.getItem('pref_theme_mode');
       if (storedTheme !== null) {
         setIsDarkMode(storedTheme === 'dark');
       }
-      const storedRingtone = window.localStorage.getItem('pref_alarm_ringtone');
+      const storedRingtone = storageService.getItem('pref_alarm_ringtone');
       if (storedRingtone) {
         const parsed = JSON.parse(storedRingtone);
         const found = ALARM_RINGTONES.find((r) => r.id === parsed?.id);

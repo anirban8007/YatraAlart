@@ -3,6 +3,7 @@ import { useApp } from '../context/AppContext';
 import { useRole } from '../context/RoleContext';
 import { alertDialog } from '../context/AlertContext';
 import { sendSos, supabase } from '../utils/api';
+import { locationService } from '../platform/platformAdapter';
 
 export function useSosTracking() {
   const { currentLat, currentLng } = useApp();
@@ -20,7 +21,7 @@ export function useSosTracking() {
       return latestCoordsRef.current;
     }
 
-    if (!navigator.geolocation) {
+    if (!locationService.isSupported()) {
       const errMsg = 'Location is not supported by this browser. Cannot send emergency SOS with coordinates.';
       setSosError(errMsg);
       alertDialog('Location Permission Required', errMsg);
@@ -28,12 +29,10 @@ export function useSosTracking() {
     }
 
     try {
-      const pos = await new Promise((resolve, reject) => {
-        navigator.geolocation.getCurrentPosition(resolve, reject, {
-          enableHighAccuracy: true,
-          timeout: 12000,
-          maximumAge: 5000,
-        });
+      const pos = await locationService.getCurrentPosition({
+        enableHighAccuracy: true,
+        timeout: 12000,
+        maximumAge: 5000,
       });
 
       return {

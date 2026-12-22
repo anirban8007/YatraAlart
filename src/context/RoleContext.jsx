@@ -1,5 +1,6 @@
 import React, { createContext, useState, useContext, useEffect } from 'react';
 import { useAuth } from './AuthContext';
+import { storageService } from '../platform/platformAdapter';
 
 const RoleContext = createContext();
 
@@ -50,7 +51,7 @@ export function RoleProvider({ children }) {
   const { session } = useAuth();
   const [userId, setUserId] = useState(() => {
     try {
-      const stored = window.localStorage.getItem(UUID_STORAGE_KEY);
+      const stored = storageService.getItem(UUID_STORAGE_KEY);
       if (stored && isValidUUID(stored)) return stored;
     } catch (_e) {
       // ignore
@@ -63,15 +64,15 @@ export function RoleProvider({ children }) {
       if (session?.user?.id) {
         const formatted = stringToUUID(session.user.id);
         setUserId(formatted);
-        window.localStorage.setItem(UUID_STORAGE_KEY, formatted);
+        storageService.setItem(UUID_STORAGE_KEY, formatted);
       } else {
-        const stored = window.localStorage.getItem(UUID_STORAGE_KEY);
+        const stored = storageService.getItem(UUID_STORAGE_KEY);
         if (stored && isValidUUID(stored)) {
           setUserId(stored);
         } else {
           const fresh = generateRandomUUID();
           setUserId(fresh);
-          window.localStorage.setItem(UUID_STORAGE_KEY, fresh);
+          storageService.setItem(UUID_STORAGE_KEY, fresh);
         }
       }
     } catch (_e) {

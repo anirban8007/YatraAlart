@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { alarmAudioService } from '../platform/platformAdapter';
 
 export default function SosCountdown({ onComplete, onCancel }) {
   const [seconds, setSeconds] = useState(5);
@@ -7,22 +8,16 @@ export default function SosCountdown({ onComplete, onCancel }) {
   useEffect(() => {
     if (seconds === 0 && !completedRef.current) {
       completedRef.current = true;
-      if ('speechSynthesis' in window) {
-        try { window.speechSynthesis.cancel(); } catch (_e) {}
-      }
+      alarmAudioService.cancelSpeech();
       onComplete();
     }
   }, [seconds, onComplete]);
 
   useEffect(() => {
-    if ('speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance('Emergency SOS will be sent in 5 seconds. Tap cancel to abort.');
-        u.rate = 0.95;
-        window.speechSynthesis.speak(u);
-      } catch (_e) {}
-    }
+    alarmAudioService.speak(
+      'Emergency SOS will be sent in 5 seconds. Tap cancel to abort.',
+      { rate: 0.95 }
+    );
 
     const interval = setInterval(() => {
       setSeconds((s) => {
@@ -36,19 +31,13 @@ export default function SosCountdown({ onComplete, onCancel }) {
 
     return () => {
       clearInterval(interval);
-      if ('speechSynthesis' in window) {
-        try { window.speechSynthesis.cancel(); } catch (_e) {}
-      }
+      alarmAudioService.cancelSpeech();
     };
   }, []);
 
   const handleCancel = () => {
-    if (navigator.vibrate) {
-      try { navigator.vibrate([80, 50, 80]); } catch (_e) {}
-    }
-    if ('speechSynthesis' in window) {
-      try { window.speechSynthesis.cancel(); } catch (_e) {}
-    }
+    alarmAudioService.vibrate([80, 50, 80]);
+    alarmAudioService.cancelSpeech();
     onCancel();
   };
 
