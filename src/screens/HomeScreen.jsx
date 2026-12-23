@@ -138,11 +138,18 @@ export default function HomeScreen() {
     setCurrentLat(lat);
     setCurrentLng(lng);
 
-    // Derive fresh live speed on every fix (prefer coords.speed >= 0, fallback to consecutive fixes)
+    // Derive fresh live speed on every fix:
+    // - Prefer positive coords.speed (> 0)
+    // - If coords.speed is null or 0 (Android Chrome can report 0 between Doppler locks),
+    //   compute displacement speed once dtSec >= 1s without resetting the anchor on sub-1s fixes.
     let computedSpeedKmh = null;
-    if (speed !== null && speed !== undefined && speed >= 0) {
+    if (speed !== null && speed !== undefined && speed > 0) {
       computedSpeedKmh = Math.round(speed * 3.6 * 10) / 10;
-    } else if (lastLiveFixRef.current) {
+      lastLiveFixRef.current = { latitude: lat, longitude: lng, timestamp: fixTs };
+    } else if (!lastLiveFixRef.current) {
+      lastLiveFixRef.current = { latitude: lat, longitude: lng, timestamp: fixTs };
+      if (speed === 0) computedSpeedKmh = 0;
+    } else {
       const dtSec = (fixTs - lastLiveFixRef.current.timestamp) / 1000;
       if (dtSec >= 1) {
         const dM = distanceM(
@@ -153,11 +160,11 @@ export default function HomeScreen() {
         );
         const derivedKmh = (dM / dtSec) * 3.6;
         if (Number.isFinite(derivedKmh) && derivedKmh <= 180) {
-          computedSpeedKmh = Math.round(derivedKmh * 10) / 10;
+          computedSpeedKmh = dM >= 3 ? Math.round(derivedKmh * 10) / 10 : 0;
         }
+        lastLiveFixRef.current = { latitude: lat, longitude: lng, timestamp: fixTs };
       }
     }
-    lastLiveFixRef.current = { latitude: lat, longitude: lng, timestamp: fixTs };
 
     if (computedSpeedKmh !== null) {
       setLiveSpeedKmh(computedSpeedKmh);
@@ -510,6 +517,14 @@ export default function HomeScreen() {
     }
   }, !isSosActive);
 
+  // Keep master route refs synced whenever 30s ETA refresh fetches a fresh geometry
+  const handleRouteRefreshed = useCallback((formattedCoords, distKm, durationMin) => {
+    fullRouteCoordsRef.current = formattedCoords;
+    initialDistanceKmRef.current = parseFloat(distKm) || 1;
+    initialDurationMinRef.current = durationMin || 1;
+    lastProgressSegIdxRef.current = 0;
+  }, []);
+
   // Live ETA Refresh
   const { isOffline } = useEtaRefresh({
     destLat,
@@ -520,6 +535,7 @@ export default function HomeScreen() {
     setRouteDistance,
     setRouteTime,
     setCurrentDurationMin,
+    onRouteRefreshed: handleRouteRefreshed,
     isTrainMode,
   });
 

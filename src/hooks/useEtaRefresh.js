@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import { getDirections } from '../utils/api';
-import { useKalmanFilter } from './useKalmanFilter';
 import { useMotionTracker } from './useMotionTracker';
 import { useApp } from '../context/AppContext';
 import { getJSON, setJSON } from '../utils/storage';
@@ -27,6 +26,7 @@ export function useEtaRefresh({
   setRouteDistance,
   setRouteTime,
   setCurrentDurationMin,
+  onRouteRefreshed,
   isTrainMode = false,
 }) {
   const { offlineMode } = useApp();
@@ -38,14 +38,13 @@ export function useEtaRefresh({
   const latestSpeed = useRef(avgSpeed);
   const isTrainRef = useRef(isTrainMode);
   const offlineModeRef = useRef(offlineMode);
-
-  const latFilter = useKalmanFilter();
-  const lngFilter = useKalmanFilter();
+  const onRouteRefreshedRef = useRef(onRouteRefreshed);
 
   useEffect(() => { latestLoc.current = { lat: currentLat, lng: currentLng }; }, [currentLat, currentLng]);
   useEffect(() => { latestDest.current = { lat: destLat, lng: destLng }; }, [destLat, destLng]);
   useEffect(() => { latestSpeed.current = avgSpeed; }, [avgSpeed]);
   useEffect(() => { isTrainRef.current = isTrainMode; }, [isTrainMode]);
+  useEffect(() => { onRouteRefreshedRef.current = onRouteRefreshed; }, [onRouteRefreshed]);
   useEffect(() => {
     offlineModeRef.current = offlineMode;
     setIsOffline(!navigator.onLine || offlineMode);
@@ -87,20 +86,22 @@ export function useEtaRefresh({
       const offline = !navigator.onLine || offlineModeRef.current;
       setIsOffline(offline);
 
-      const smoothLat = latFilter.filter(lat);
-      const smoothLng = lngFilter.filter(lng);
       const dLat = latestDest.current.lat;
       const dLng = latestDest.current.lng;
 
+      // Use the live filtered GPS coordinate directly.
+      // (A low-gain Kalman filter sampled once per 30s lagged kilometers behind moving vehicles/trains
+      //  and overwrote the trimmed polyline back to an old origin point.)
       if (!offline) {
         try {
-          const data = await getDirections(smoothLat, smoothLng, dLat, dLng);
+          const data = await getDirections(lat, lng, dLat, dLng);
           if (data.geometry?.coordinates) {
             const formattedCoords = data.geometry.coordinates.map(([clng, clat]) => ({
               latitude: clat,
               longitude: clng,
             }));
             setRouteCoords(formattedCoords);
+            onRouteRefreshedRef.current?.(formattedCoords, data.distance_km, data.duration_min);
             await setJSON(CACHED_ROUTE_KEY, { routeCoords: formattedCoords, timestamp: Date.now() });
           }
           setRouteDistance(data.distance_km);
@@ -117,7 +118,7 @@ export function useEtaRefresh({
           }
         } catch (_e) { /* silent */ }
 
-        const remainingKm = getDistanceKm(smoothLat, smoothLng, dLat, dLng);
+        const remainingKm = getDistanceKm(lat, lng, dLat, dLng);
         const speed = latestSpeed.current > 2 ? latestSpeed.current : 30;
         const estimatedMin = Math.round((remainingKm / speed) * 60);
 
