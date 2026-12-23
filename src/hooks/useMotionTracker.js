@@ -2,8 +2,13 @@ import { useRef, useState, useEffect } from 'react';
 import { distanceM } from '../utils/haversine';
 import { useApp } from '../context/AppContext';
 
+const MAX_WINDOW = 5;
+const MOVING_THRESHOLD = 2; // km/h
+const MIN_SAMPLE_SEC = 2;
+const MAX_PLAUSIBLE_KMH = 180; // supports high-speed express trains
+
 export function useMotionTracker() {
-  const { currentLat, currentLng, destLat, destLng, journeyStarted, setJourneyStarted } = useApp();
+  const { currentLat, currentLng, journeyStarted, setJourneyStarted } = useApp();
 
   const speedWindow = useRef([]);
   const lastPosition = useRef(null);
@@ -13,11 +18,8 @@ export function useMotionTracker() {
   const [isMoving, setIsMoving] = useState(false);
   const [samplesCount, setSamplesCount] = useState(0);
 
-  const MAX_WINDOW = 5;
-  const MOVING_THRESHOLD = 2; // km/h
-
   useEffect(() => {
-    if (!currentLat || !currentLng || !destLat || !destLng) return;
+    if (!currentLat || !currentLng) return;
 
     const now = Date.now();
 
@@ -28,7 +30,7 @@ export function useMotionTracker() {
     }
 
     const timeDiffSec = (now - lastPositionTime.current) / 1000;
-    if (timeDiffSec < 10) return;
+    if (timeDiffSec < MIN_SAMPLE_SEC) return;
 
     const dist = distanceM(
       lastPosition.current.lat,
@@ -38,6 +40,11 @@ export function useMotionTracker() {
     );
 
     const speedKmh = (dist / 1000) / (timeDiffSec / 3600);
+    if (!Number.isFinite(speedKmh) || speedKmh > MAX_PLAUSIBLE_KMH) {
+      lastPosition.current = { lat: currentLat, lng: currentLng };
+      lastPositionTime.current = now;
+      return;
+    }
 
     speedWindow.current.push(speedKmh);
     if (speedWindow.current.length > MAX_WINDOW) {
@@ -58,7 +65,7 @@ export function useMotionTracker() {
 
     lastPosition.current = { lat: currentLat, lng: currentLng };
     lastPositionTime.current = now;
-  }, [currentLat, currentLng, destLat, destLng, journeyStarted, setJourneyStarted]);
+  }, [currentLat, currentLng, journeyStarted, setJourneyStarted]);
 
   function predictETA(remainingDistanceKm) {
     if (avgSpeed < MOVING_THRESHOLD || remainingDistanceKm <= 0) return null;

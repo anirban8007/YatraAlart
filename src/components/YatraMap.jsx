@@ -21,6 +21,7 @@ export default function YatraMap({
   const mapRef = useRef(null);
   const tileLayerRef = useRef(null);
   const userMarkerRef = useRef(null);
+  const userIconRef = useRef(null);
   const destMarkerRef = useRef(null);
   const originStationMarkerRef = useRef(null);
   const destStationMarkerRef = useRef(null);
@@ -74,20 +75,26 @@ export default function YatraMap({
     tileLayerRef.current.bringToBack?.();
   }, [isDarkMode]);
 
-  // Update user location marker
+  // Update user location blue dot immediately on every GPS fix (no marker/icon recreation flicker)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !currentLat || !currentLng) return;
+    if (!map || typeof currentLat !== 'number' || typeof currentLng !== 'number') return;
+    if (!Number.isFinite(currentLat) || !Number.isFinite(currentLng) || (currentLat === 0 && currentLng === 0)) return;
 
-    const userIcon = L.divIcon({
-      className: 'ya-user-marker-wrapper',
-      html: '<div class="ya-user-pulse"></div><div class="ya-user-dot"></div>',
-      iconSize: [28, 28],
-      iconAnchor: [14, 14],
-    });
+    if (!userIconRef.current) {
+      userIconRef.current = L.divIcon({
+        className: 'ya-user-marker-wrapper',
+        html: '<div class="ya-user-pulse"></div><div class="ya-user-dot"></div>',
+        iconSize: [28, 28],
+        iconAnchor: [14, 14],
+      });
+    }
 
     if (!userMarkerRef.current) {
-      userMarkerRef.current = L.marker([currentLat, currentLng], { icon: userIcon, zIndexOffset: 1000 })
+      userMarkerRef.current = L.marker([currentLat, currentLng], {
+        icon: userIconRef.current,
+        zIndexOffset: 1000,
+      })
         .addTo(map)
         .bindPopup('You are here');
     } else {

@@ -78,6 +78,8 @@ export default function HomeScreen() {
   const initialDurationMinRef = useRef(null);
   const lastProgressSegIdxRef = useRef(0);
   const consecutiveAlarmTriggersRef = useRef(0);
+  const lastLiveFixRef = useRef(null);
+  const [liveSpeedKmh, setLiveSpeedKmh] = useState(null);
 
   const { startSOS, stopSOS, isSosActive, updateCount, sosError } = useSosTracking();
 
@@ -127,15 +129,41 @@ export default function HomeScreen() {
   }, [currentLat, currentLng, setCurrentDurationMin, setRouteCoords]);
 
   // GPS Location Updates, Live Blue Path Trimming & Off-Route Recalculation
-  const { gpsStatus, gpsError, retryGps } = useGpsTracking((location) => {
+  const { gpsStatus, gpsError, isStale: isGpsStale, retryGps } = useGpsTracking((location) => {
     const lat = location.latitude;
     const lng = location.longitude;
     const speed = location.speed;
+    const fixTs = location.timestamp || Date.now();
 
     setCurrentLat(lat);
     setCurrentLng(lng);
 
-    const currentSpeedKmh = speed !== null && speed !== undefined && speed >= 0 ? speed * 3.6 : avgSpeed;
+    // Derive fresh live speed on every fix (prefer coords.speed >= 0, fallback to consecutive fixes)
+    let computedSpeedKmh = null;
+    if (speed !== null && speed !== undefined && speed >= 0) {
+      computedSpeedKmh = Math.round(speed * 3.6 * 10) / 10;
+    } else if (lastLiveFixRef.current) {
+      const dtSec = (fixTs - lastLiveFixRef.current.timestamp) / 1000;
+      if (dtSec >= 1) {
+        const dM = distanceM(
+          lastLiveFixRef.current.latitude,
+          lastLiveFixRef.current.longitude,
+          lat,
+          lng
+        );
+        const derivedKmh = (dM / dtSec) * 3.6;
+        if (Number.isFinite(derivedKmh) && derivedKmh <= 180) {
+          computedSpeedKmh = Math.round(derivedKmh * 10) / 10;
+        }
+      }
+    }
+    lastLiveFixRef.current = { latitude: lat, longitude: lng, timestamp: fixTs };
+
+    if (computedSpeedKmh !== null) {
+      setLiveSpeedKmh(computedSpeedKmh);
+    }
+
+    const currentSpeedKmh = computedSpeedKmh !== null ? computedSpeedKmh : avgSpeed;
     if ((speed !== null && speed !== undefined && speed >= 2.0) || currentSpeedKmh >= 7.2) {
       if (!hasSpeedExceeded2mps) {
         setHasSpeedExceeded2mps(true);
@@ -685,7 +713,15 @@ export default function HomeScreen() {
       <div className="ya-status-bar">
         <span className="ya-status-text">
           {currentLat
-            ? `📍 GPS Active | ${isMoving ? `${avgSpeed} km/h` : 'Stationary'}${nearestTrackDistKm ? ` • 🚆 Track: ${nearestTrackDistKm} km` : ''}`
+            ? (() => {
+                const effectiveSpeed = liveSpeedKmh !== null ? liveSpeedKmh : avgSpeed;
+                const speedLabel = isGpsStale
+                  ? 'Reconnecting GPS...'
+                  : effectiveSpeed >= 2
+                    ? `${effectiveSpeed} km/h`
+                    : 'Stationary';
+                return `📍 ${isGpsStale ? 'GPS Stale' : 'GPS Active'} | ${speedLabel}${nearestTrackDistKm ? ` • 🚆 Track: ${nearestTrackDistKm} km` : ''}`;
+              })()
             : gpsError
               ? `⚠️ ${gpsError}`
               : '📡 Getting location...'}
