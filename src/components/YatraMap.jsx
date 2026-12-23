@@ -3,6 +3,8 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { useApp } from '../context/AppContext';
 import { getMapTileConfig } from '../utils/mapTiles';
+import { distanceM } from '../utils/haversine';
+import { computeAnimationPlan, interpolateLatLng } from '../utils/markerInterpolation';
 
 export default function YatraMap({
   currentLat,
@@ -26,7 +28,12 @@ export default function YatraMap({
   const originStationMarkerRef = useRef(null);
   const destStationMarkerRef = useRef(null);
   const routeLayerRef = useRef(null);
+  const roadPolylineRef = useRef(null);
+  const roadLatLngsRef = useRef([]);
   const hasCenteredRef = useRef(false);
+  const userAnimRafRef = useRef(null);
+  const lastFixTimeRef = useRef(0);
+  const lastTargetLatLngRef = useRef(null);
 
   // Initialize Leaflet map once
   useEffect(() => {
@@ -49,15 +56,24 @@ export default function YatraMap({
     mapRef.current = map;
 
     return () => {
+      if (userAnimRafRef.current !== null) {
+        cancelAnimationFrame(userAnimRafRef.current);
+        userAnimRafRef.current = null;
+      }
       map.remove();
       mapRef.current = null;
       tileLayerRef.current = null;
       userMarkerRef.current = null;
+      userIconRef.current = null;
       destMarkerRef.current = null;
       originStationMarkerRef.current = null;
       destStationMarkerRef.current = null;
       routeLayerRef.current = null;
+      roadPolylineRef.current = null;
+      roadLatLngsRef.current = [];
       hasCenteredRef.current = false;
+      lastFixTimeRef.current = 0;
+      lastTargetLatLngRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -75,7 +91,8 @@ export default function YatraMap({
     tileLayerRef.current.bringToBack?.();
   }, [isDarkMode]);
 
-  // Update user location blue dot immediately on every GPS fix (no marker/icon recreation flicker)
+  // Smoothly animate user location blue dot on every GPS fix via requestAnimationFrame
+  // (never CSS-transition Leaflet's own pan/zoom transform, and never recreate the marker/icon)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || typeof currentLat !== 'number' || typeof currentLng !== 'number') return;
@@ -90,6 +107,21 @@ export default function YatraMap({
       });
     }
 
+    const syncRoadTail = (lat, lng) => {
+      const poly = roadPolylineRef.current;
+      const pts = roadLatLngsRef.current;
+      if (!poly || !pts || pts.length < 2) return;
+      // Keep the trimmed blue line attached to the gliding dot only when on-route (within existing 55m tolerance)
+      if (distanceM(pts[0][0], pts[0][1], lat, lng) <= 55) {
+        pts[0] = [lat, lng];
+        poly.setLatLngs(pts);
+      }
+    };
+
+    const now = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
+    const fixIntervalMs = lastFixTimeRef.current > 0 ? now - lastFixTimeRef.current : 0;
+    const to = { lat: currentLat, lng: currentLng };
+
     if (!userMarkerRef.current) {
       userMarkerRef.current = L.marker([currentLat, currentLng], {
         icon: userIconRef.current,
@@ -97,8 +129,62 @@ export default function YatraMap({
       })
         .addTo(map)
         .bindPopup('You are here');
+      lastFixTimeRef.current = now;
+      lastTargetLatLngRef.current = to;
+      syncRoadTail(currentLat, currentLng);
     } else {
-      userMarkerRef.current.setLatLng([currentLat, currentLng]);
+      const currentRendered = userMarkerRef.current.getLatLng();
+      const from = { lat: currentRendered.lat, lng: currentRendered.lng };
+      const prevTarget = lastTargetLatLngRef.current;
+
+      // Avoid restarting an animation for duplicate identical fixes
+      if (prevTarget && prevTarget.lat === to.lat && prevTarget.lng === to.lng) {
+        return;
+      }
+
+      const plan = computeAnimationPlan(from, to, fixIntervalMs, Boolean(prevTarget), distanceM);
+      lastFixTimeRef.current = now;
+      lastTargetLatLngRef.current = to;
+
+      if (plan.mode === 'skip') {
+        return;
+      }
+
+      if (userAnimRafRef.current !== null) {
+        cancelAnimationFrame(userAnimRafRef.current);
+        userAnimRafRef.current = null;
+      }
+
+      if (plan.mode === 'snap') {
+        userMarkerRef.current.setLatLng([to.lat, to.lng]);
+        syncRoadTail(to.lat, to.lng);
+      } else {
+        let startTime = null;
+        const duration = plan.durationMs;
+        const easing = plan.easing;
+
+        const step = (frameNow) => {
+          const marker = userMarkerRef.current;
+          if (!marker) {
+            userAnimRafRef.current = null;
+            return;
+          }
+          if (startTime === null) startTime = frameNow;
+          const t = (frameNow - startTime) / duration;
+          if (t >= 1) {
+            marker.setLatLng([to.lat, to.lng]);
+            syncRoadTail(to.lat, to.lng);
+            userAnimRafRef.current = null;
+            return;
+          }
+          const pos = interpolateLatLng(from, to, t, easing);
+          marker.setLatLng([pos.lat, pos.lng]);
+          syncRoadTail(pos.lat, pos.lng);
+          userAnimRafRef.current = requestAnimationFrame(step);
+        };
+
+        userAnimRafRef.current = requestAnimationFrame(step);
+      }
     }
 
     if (!hasCenteredRef.current) {
@@ -179,15 +265,17 @@ export default function YatraMap({
     }
   }, [trainLegs, originStation, destStation]);
 
-  // Draw route polylines (standard Road-only unchanged, or strictly typed multi-modal legs)
+  // Draw route polylines (standard Road-only reuses polyline instance to avoid flicker on live trim)
   useEffect(() => {
     const group = routeLayerRef.current;
     if (!group) return;
-    group.clearLayers();
 
     const hasTrainLegs = Array.isArray(trainLegs) && trainLegs.length > 0;
 
     if (hasTrainLegs) {
+      roadPolylineRef.current = null;
+      roadLatLngsRef.current = [];
+      group.clearLayers();
       trainLegs.forEach((leg, index) => {
         if (!leg.coords || leg.coords.length < 2) return;
         const latLngs = leg.coords.map((c) => [c.latitude, c.longitude]);
@@ -271,13 +359,29 @@ export default function YatraMap({
         }
       });
     } else if (routeCoords && routeCoords.length > 1) {
-      // Road-only mode — 100% unchanged v1.0 style
+      // Road-only mode — preserve v1.0 style and update in-place via setLatLngs (zero tear-down flicker)
       const latLngs = routeCoords.map((coord) => [coord.latitude, coord.longitude]);
-      L.polyline(latLngs, {
-        color: '#2563EB',
-        weight: 5,
-        opacity: 0.85,
-      }).addTo(group);
+      if (userMarkerRef.current) {
+        const rendered = userMarkerRef.current.getLatLng();
+        if (distanceM(latLngs[0][0], latLngs[0][1], rendered.lat, rendered.lng) <= 55) {
+          latLngs[0] = [rendered.lat, rendered.lng];
+        }
+      }
+      roadLatLngsRef.current = latLngs;
+      if (roadPolylineRef.current && group.hasLayer(roadPolylineRef.current)) {
+        roadPolylineRef.current.setLatLngs(latLngs);
+      } else {
+        group.clearLayers();
+        roadPolylineRef.current = L.polyline(latLngs, {
+          color: '#2563EB',
+          weight: 5,
+          opacity: 0.85,
+        }).addTo(group);
+      }
+    } else {
+      roadPolylineRef.current = null;
+      roadLatLngsRef.current = [];
+      group.clearLayers();
     }
   }, [routeCoords, trainLegs, activeLegIndex]);
 

@@ -511,6 +511,8 @@ button {
   border-radius: 50%;
   background: rgba(37, 99, 235, 0.28);
   animation: ya-pulse 1.8s ease-out infinite;
+  pointer-events: none;
+  will-change: transform, opacity;
 }
 
 .ya-user-dot {
