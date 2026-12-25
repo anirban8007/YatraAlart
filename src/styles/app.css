@@ -2823,6 +2823,65 @@ button {
   border-radius: 999px;
 }
 
+.ya-picker-group {
+  margin-top: 8px;
+}
+
+.ya-picker-label {
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #64748b;
+  margin-bottom: 4px;
+}
+
+.ya-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ya-picker-chip {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.25;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.ya-picker-chip.route-chip {
+  border-radius: 8px;
+  text-align: left;
+}
+
+.ya-picker-chip.active {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+
+.ya-dark .ya-picker-label {
+  color: #94a3b8;
+}
+
+.ya-dark .ya-picker-chip {
+  background: #1e293b;
+  border-color: #334155;
+  color: #e2e8f0;
+}
+
+.ya-dark .ya-picker-chip.active {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
 .ya-narration-summary {
   margin-top: 6px;
   padding: 7px 9px;

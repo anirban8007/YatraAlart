@@ -39,7 +39,8 @@ export default function HomeScreen() {
     hasSpeedExceeded2mps, setHasSpeedExceeded2mps,
   } = useApp();
 
-  const { avgSpeed, isMoving } = useMotionTracker();
+  const [liveSpeedMps, setLiveSpeedMps] = useState(null);
+  const { avgSpeed, isMoving } = useMotionTracker(liveSpeedMps);
 
   const [travelMode, setTravelMode] = useState('road');
   const [routeDistance, setRouteDistance] = useState(null);
@@ -140,6 +141,9 @@ export default function HomeScreen() {
 
     setCurrentLat(lat);
     setCurrentLng(lng);
+    setLiveSpeedMps(
+      typeof speed === 'number' && Number.isFinite(speed) && speed >= 0 ? speed : null
+    );
 
     // Derive fresh live speed on every fix:
     // - Prefer positive coords.speed (> 0)
@@ -254,8 +258,14 @@ export default function HomeScreen() {
     narrationSummary,
     cacheHit,
     missedStopInfo,
+    nearbyOriginStations,
+    selectedOriginStationId,
+    candidateRoutes,
+    selectedCandidateId,
     clearMissedStop,
     startTrainMode,
+    selectOriginStation,
+    selectRouteCandidate,
     clearTrainMode,
     setLeg,
   } = useTrainJourney({
@@ -319,7 +329,7 @@ export default function HomeScreen() {
 
       const mod = String(activeLeg.modality_class || '').toUpperCase();
 
-      // Leg 3 / WALK leg: smooth quiet visual/voice pedestrian guidance (NO loud siren)
+      // Any WALK leg (interchange transfer or short last-mile walk): quiet visual/voice pedestrian guidance (NO loud siren)
       if (mod === 'WALK') {
         alertedLegsRef.current.add(activeLegIndex);
         triggeredLegIndexRef.current = activeLegIndex;
@@ -327,9 +337,13 @@ export default function HomeScreen() {
           ? Math.round(activeLeg.baseline_distance_m)
           : Math.round(parseFloat(activeLeg.distanceKm || 0) * 1000);
         const mins = activeLeg.durationMin || Math.max(1, Math.round((activeLeg.baseline_duration_sec || 0) / 60));
+        const walkLabel = activeLeg.is_transfer ? 'INTERCHANGE WALK' : 'WALK GUIDANCE';
+        const walkTarget = activeLeg.targetName || activeLeg.to_station_name || destName?.split(',')?.[0]?.trim() || 'your destination';
         setAlarmOverlayMeta({
-          stageLabel: 'WALK GUIDANCE',
-          customMessage: `Walk ${meters} m (${mins} min) to ${activeLeg.to_station_name || destName || 'your destination'}.`,
+          stageLabel: walkLabel,
+          customMessage: activeLeg.is_transfer
+            ? `Walk ${meters} m (${mins} min) to ${walkTarget} to transfer.`
+            : `Walk ${meters} m (${mins} min) to ${walkTarget}.`,
           isWalkGuidance: true,
           exitGateNote: activeLeg.from_gate || activeLeg.to_gate || null,
         });
@@ -930,6 +944,52 @@ export default function HomeScreen() {
                     )}
                   </div>
 
+                  {/* Nearby Origin Boarding Station Picker (e.g. Hridaypur vs Barasat Jn) */}
+                  {Array.isArray(nearbyOriginStations) && nearbyOriginStations.length > 1 && (
+                    <div className="ya-picker-group">
+                      <div className="ya-picker-label">Board from:</div>
+                      <div className="ya-picker-row">
+                        {nearbyOriginStations.map((st) => {
+                          const isSelected = st.station_id === selectedOriginStationId || (!selectedOriginStationId && st.name === originStation?.name);
+                          return (
+                            <button
+                              key={st.station_id || st.name}
+                              type="button"
+                              className={`ya-picker-chip ${isSelected ? 'active' : ''}`}
+                              onClick={() => selectOriginStation(st.station_id)}
+                            >
+                              {st.modality_class === 'METRO' ? 'M ' : '🚆 '}
+                              {st.name} · {st.distanceKm} km
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Alternate Valid Route Options (e.g. Direct Rail vs Rail + Green Line Metro) */}
+                  {Array.isArray(candidateRoutes) && candidateRoutes.length > 1 && (
+                    <div className="ya-picker-group">
+                      <div className="ya-picker-label">Route options:</div>
+                      <div className="ya-picker-row">
+                        {candidateRoutes.map((cand, cIdx) => {
+                          const isSelected = cand.candidate_id === selectedCandidateId || (!selectedCandidateId && cIdx === 0);
+                          const cMin = cand.totalDurationMin ?? Math.max(1, Math.round((cand.total_duration_sec || 0) / 60));
+                          return (
+                            <button
+                              key={cand.candidate_id || cIdx}
+                              type="button"
+                              className={`ya-picker-chip route-chip ${isSelected ? 'active' : ''}`}
+                              onClick={() => selectRouteCandidate(cand.candidate_id)}
+                            >
+                              {cand.label || `Option ${cIdx + 1}`} · {cMin}m
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {missedStopInfo?.missed && (
                     <button
                       type="button"
@@ -960,13 +1020,13 @@ export default function HomeScreen() {
                     const modeLabel = isMetro
                       ? `Metro${leg.line_name ? ` · ${leg.line_name}` : ''}`
                       : mod === 'SUBURBAN_RAIL'
-                        ? 'Local Train'
+                        ? 'Suburban Rail'
                         : mod === 'RRTS'
                           ? 'RRTS'
                           : isRail
                             ? 'Train'
                             : isWalk
-                              ? 'Walk'
+                              ? (leg.is_transfer ? 'Interchange' : 'Walk')
                               : 'Road';
                     const walkMeters = leg.baseline_distance_m != null
                       ? Math.round(leg.baseline_distance_m)
@@ -1029,7 +1089,7 @@ export default function HomeScreen() {
           )}
 
           {/* Alarm Panel */}
-          <AlarmPanel avgSpeed={avgSpeed} />
+          <AlarmPanel avgSpeed={liveSpeedKmh !== null ? liveSpeedKmh : avgSpeed} />
 
           <div className="ya-action-row">
             <button type="button" className="ya-pair-btn" onClick={() => setShowPairing(true)}>

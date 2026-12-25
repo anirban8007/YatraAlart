@@ -425,23 +425,41 @@ export async function verifyAndNarrateWithGemini({
     },
   };
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const modelChain = Array.from(new Set([model, 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash']));
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
 
   try {
-    const res = await fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify(payload),
-      signal: ctrl.signal,
-    });
+    let res = null;
+    let activeModel = model;
+    let lastHttpError = null;
+    for (const candidateModel of modelChain) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`;
+      const attempt = await fetchImpl(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      if (attempt.ok) {
+        res = attempt;
+        activeModel = candidateModel;
+        break;
+      }
+      let errDetail = '';
+      try {
+        errDetail = typeof attempt.text === 'function' ? (await attempt.text()).slice(0, 240) : '';
+      } catch (_e) { /* ignore */ }
+      lastHttpError = `Gemini (${candidateModel}) HTTP ${attempt.status}${errDetail ? `: ${errDetail}` : ''}`;
+      console.warn(lastHttpError);
+      if (attempt.status !== 404 && attempt.status !== 400) break;
+    }
 
-    if (!res.ok) {
-      throw new Error(`Gemini HTTP ${res.status}`);
+    if (!res) {
+      throw new Error(lastHttpError || 'Gemini request failed');
     }
 
     const body = await res.json();
@@ -483,7 +501,7 @@ export async function verifyAndNarrateWithGemini({
 
     return {
       used_llm: true,
-      model,
+      model: activeModel,
       llm_overridden: !llmPickedValid && Boolean(parsed.selected_candidate_id),
       selected_candidate_id: chosenId,
       short_trip_guard_triggered: Boolean(parsed.short_trip_guard_triggered),

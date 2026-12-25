@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { storageService } from '../platform/platformAdapter';
 import { recordTelemetry } from '../shared/telemetry.js';
+import { classifyStationModality } from '../shared/transitGraph.js';
 
 // Read backend configuration from Vite environment variables.
 // Never embed a Supabase service_role JWT in frontend code — always use the public anon key.
@@ -385,6 +386,7 @@ export async function searchNearbyRailwayStations(lat, lng, radiusMeters = 10000
             city,
             lat: sLat,
             lng: sLng,
+            modality_class: classifyStationModality(rawName, { city, description: p.description }),
           });
         });
       }
@@ -412,6 +414,7 @@ export async function searchNearbyRailwayStations(lat, lng, radiusMeters = 10000
             city,
             lat: sLat,
             lng: sLng,
+            modality_class: classifyStationModality(rawName, { city, description: p.description }),
           });
         });
       }
@@ -654,7 +657,15 @@ export async function verifySosCode(code) {
 
 // ── v2.0 Hybrid Neuro-Symbolic Multi-Modal Transit API ─────────
 
-export async function fetchHybridTransitPlan({ originLat, originLng, destLat, destLng, gtfsVersion }) {
+export async function fetchHybridTransitPlan({
+  originLat,
+  originLng,
+  destLat,
+  destLng,
+  destName,
+  selectedOriginStationId,
+  gtfsVersion,
+}) {
   if (!isSupabaseConfigured) return null;
   try {
     const { data, error } = await supabase.functions.invoke('transit-hybrid', {
@@ -663,12 +674,17 @@ export async function fetchHybridTransitPlan({ originLat, originLng, destLat, de
         originLng,
         destLat,
         destLng,
+        ...(destName ? { destName } : {}),
+        ...(selectedOriginStationId ? { selectedOriginStationId } : {}),
         ...(gtfsVersion ? { gtfsVersion } : {}),
       },
     });
     if (error || !data) {
       if (error) console.warn('transit-hybrid API warning:', error.message);
       return null;
+    }
+    if (data.status === 'FALLBACK_TO_ROAD' || data.status === 'ERROR') {
+      console.warn('transit-hybrid returned fallback:', data.reason || data.error || data.status);
     }
     if (data.cache_hit) {
       recordTelemetry('corridor_cache_hit', { provider: 'transit_hybrid_edge' });

@@ -7,7 +7,7 @@ const MOVING_THRESHOLD = 2; // km/h
 const MIN_SAMPLE_SEC = 2;
 const MAX_PLAUSIBLE_KMH = 180; // supports high-speed express trains
 
-export function useMotionTracker() {
+export function useMotionTracker(liveSpeedMps = null) {
   const { currentLat, currentLng, journeyStarted, setJourneyStarted } = useApp();
 
   const speedWindow = useRef([]);
@@ -22,28 +22,44 @@ export function useMotionTracker() {
     if (!currentLat || !currentLng) return;
 
     const now = Date.now();
+    const hasHardwareSpeed =
+      typeof liveSpeedMps === 'number' &&
+      Number.isFinite(liveSpeedMps) &&
+      liveSpeedMps >= 0 &&
+      liveSpeedMps <= MAX_PLAUSIBLE_KMH / 3.6;
 
-    if (lastPosition.current === null) {
+    let speedKmh = null;
+
+    if (hasHardwareSpeed) {
+      // Prefer direct GPS Doppler speed (matches top status bar readout without haversine spike noise)
+      speedKmh = liveSpeedMps * 3.6;
       lastPosition.current = { lat: currentLat, lng: currentLng };
       lastPositionTime.current = now;
-      return;
-    }
+    } else {
+      if (lastPosition.current === null) {
+        lastPosition.current = { lat: currentLat, lng: currentLng };
+        lastPositionTime.current = now;
+        return;
+      }
 
-    const timeDiffSec = (now - lastPositionTime.current) / 1000;
-    if (timeDiffSec < MIN_SAMPLE_SEC) return;
+      const timeDiffSec = (now - lastPositionTime.current) / 1000;
+      if (timeDiffSec < MIN_SAMPLE_SEC) return;
 
-    const dist = distanceM(
-      lastPosition.current.lat,
-      lastPosition.current.lng,
-      currentLat,
-      currentLng
-    );
+      const dist = distanceM(
+        lastPosition.current.lat,
+        lastPosition.current.lng,
+        currentLat,
+        currentLng
+      );
 
-    const speedKmh = (dist / 1000) / (timeDiffSec / 3600);
-    if (!Number.isFinite(speedKmh) || speedKmh > MAX_PLAUSIBLE_KMH) {
+      const derived = (dist / 1000) / (timeDiffSec / 3600);
       lastPosition.current = { lat: currentLat, lng: currentLng };
       lastPositionTime.current = now;
-      return;
+
+      if (!Number.isFinite(derived) || derived > MAX_PLAUSIBLE_KMH) {
+        return;
+      }
+      speedKmh = derived;
     }
 
     speedWindow.current.push(speedKmh);
@@ -62,10 +78,7 @@ export function useMotionTracker() {
     if (moving && !journeyStarted) {
       setJourneyStarted(true);
     }
-
-    lastPosition.current = { lat: currentLat, lng: currentLng };
-    lastPositionTime.current = now;
-  }, [currentLat, currentLng, journeyStarted, setJourneyStarted]);
+  }, [currentLat, currentLng, liveSpeedMps, journeyStarted, setJourneyStarted]);
 
   function predictETA(remainingDistanceKm) {
     if (avgSpeed < MOVING_THRESHOLD || remainingDistanceKm <= 0) return null;

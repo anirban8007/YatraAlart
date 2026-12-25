@@ -5,6 +5,7 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.108.2";
+import { buildDenoGraphCandidates } from "./transitGraph.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -105,7 +106,16 @@ serve(async (req) => {
   }
 
   try {
-    const { originLat, originLng, destLat, destLng, gtfsVersion: reqVersion } = await req.json();
+    const {
+      originLat,
+      originLng,
+      destLat,
+      destLng,
+      destName = "Destination",
+      selectedOriginStationId = null,
+      gtfsVersion: reqVersion,
+    } = await req.json();
+    const finalDestLabel = String(destName || "Destination").split(",")[0].trim() || "Destination";
     if ([originLat, originLng, destLat, destLng].some((v) => typeof v !== "number")) {
       return new Response(JSON.stringify({ error: "originLat, originLng, destLat, destLng must be numbers" }), {
         status: 400,
@@ -138,17 +148,23 @@ serve(async (req) => {
       );
     }
 
-    // 2. Cache-First lookup (H3 Corridor Memory Cache)
+    // 2. Cache-First lookup (H3 Corridor Memory Cache — skip when user overrides boarding station)
     const originH3 = latLngToHexCell(originLat, originLng, 9);
     const destH3 = latLngToHexCell(destLat, destLng, 9);
-    const { data: cachedRows } = await supabase.rpc("lookup_corridor_memory", {
-      p_origin_h3: originH3,
-      p_dest_h3: destH3,
-      p_travel_mode: "multimodal",
-      p_gtfs_version: gtfsVersion,
-      p_h3_resolution: 9,
-    });
-    const cached = Array.isArray(cachedRows) ? cachedRows[0] : null;
+    let cached: any = null;
+    if (!selectedOriginStationId) {
+      const { data: cachedRows, error: cacheErr } = await supabase.rpc("lookup_corridor_memory", {
+        p_origin_h3: originH3,
+        p_dest_h3: destH3,
+        p_travel_mode: "multimodal",
+        p_gtfs_version: gtfsVersion,
+        p_h3_resolution: 9,
+      });
+      if (cacheErr) {
+        console.warn("lookup_corridor_memory RPC error:", cacheErr.message);
+      }
+      cached = Array.isArray(cachedRows) ? cachedRows[0] : null;
+    }
     if (cached) {
       console.info(
         "[TELEMETRY]",
@@ -181,70 +197,114 @@ serve(async (req) => {
     }
 
     // 3. Deterministic lookup from PostGIS v2.0 strictly typed stations
-    const { data: origStops } = await supabase.rpc("find_nearest_transit_stops", {
+    const { data: origStops, error: origErr } = await supabase.rpc("find_nearest_transit_stops", {
       user_lat: originLat,
       user_lng: originLng,
       allowed_modalities: ["METRO", "SUBURBAN_RAIL", "MAINLINE_RAIL", "RRTS"],
       radius_m: 12000,
       max_results: 4,
     });
-    const { data: destStops } = await supabase.rpc("find_nearest_transit_stops", {
+    if (origErr) {
+      console.warn("find_nearest_transit_stops (origin) RPC error:", origErr.message);
+    }
+    const { data: destStops, error: destErr } = await supabase.rpc("find_nearest_transit_stops", {
       user_lat: destLat,
       user_lng: destLng,
       allowed_modalities: ["METRO", "SUBURBAN_RAIL", "MAINLINE_RAIL", "RRTS"],
       radius_m: 12000,
       max_results: 4,
     });
+    if (destErr) {
+      console.warn("find_nearest_transit_stops (dest) RPC error:", destErr.message);
+    }
 
     const verifiedMap = new Map<string, any>();
     [...(origStops || []), ...(destStops || [])].forEach((s: any) => verifiedMap.set(s.station_id, s));
 
     const candidates: any[] = [];
-    for (const mod of ["METRO", "SUBURBAN_RAIL", "MAINLINE_RAIL", "RRTS"]) {
-      const o = (origStops || []).find((s: any) => s.modality_class === mod);
-      const d = (destStops || []).find((s: any) => s.modality_class === mod);
-      if (!o || !d || o.station_id === d.station_id) continue;
-      if (haversineM(o.latitude, o.longitude, d.latitude, d.longitude) < 2500) continue;
+    // Prefer built-in verified Kolkata/regional graph (includes real line connectivity + walk interchanges)
+    const graphResult = buildDenoGraphCandidates(
+      originLat,
+      originLng,
+      destLat,
+      destLng,
+      finalDestLabel,
+      selectedOriginStationId
+    );
+    if (graphResult.candidates.length > 0) {
+      graphResult.verifiedStations.forEach((s) => verifiedMap.set(s.station_id, s));
+      candidates.push(...graphResult.candidates);
+      console.info(
+        "[TELEMETRY]",
+        JSON.stringify({
+          event: "open_routing_success",
+          provider: "builtin_kolkata_transit_graph",
+          count: graphResult.candidates.length,
+        })
+      );
+    }
 
-      const accM = haversineM(originLat, originLng, o.latitude, o.longitude);
-      const egrM = haversineM(d.latitude, d.longitude, destLat, destLng);
-      const trM = haversineM(o.latitude, o.longitude, d.latitude, d.longitude) * (mod === "METRO" ? 1.15 : 1.2);
-      const legs = [
-        {
-          order: 1,
-          modality_class: accM <= 800 ? "WALK" : "ROAD",
-          to_station_id: o.station_id,
-          to_station_name: o.name,
-          baseline_distance_m: Math.round(accM * 1.25),
-          baseline_duration_sec: Math.round((accM * 1.25) / (accM <= 800 ? 1.25 : 6.94)),
-        },
-        {
-          order: 2,
-          modality_class: mod,
-          from_station_id: o.station_id,
-          to_station_id: d.station_id,
-          from_station_name: o.name,
-          to_station_name: d.name,
-          line_name: o.metadata?.line_name || null,
-          baseline_distance_m: Math.round(trM),
-          baseline_duration_sec: Math.max(180, Math.round(trM / (mod === "METRO" ? 9.5 : 15))),
-        },
-        {
-          order: 3,
-          modality_class: egrM <= 1200 ? "WALK" : "ROAD",
-          from_station_id: d.station_id,
-          from_station_name: d.name,
-          to_name: "destination",
-          baseline_distance_m: Math.round(egrM * 1.25),
-          baseline_duration_sec: Math.round((egrM * 1.25) / (egrM <= 1200 ? 1.25 : 6.94)),
-        },
-      ];
-      candidates.push({
-        candidate_id: `pg_${mod.toLowerCase()}`,
-        legs,
-        total_duration_sec: legs.reduce((s, l) => s + l.baseline_duration_sec, 0),
-        total_distance_m: legs.reduce((s, l) => s + l.baseline_distance_m, 0),
-      });
+    if (candidates.length === 0) {
+      for (const mod of ["METRO", "SUBURBAN_RAIL", "MAINLINE_RAIL", "RRTS"]) {
+        const o = (origStops || []).find((s: any) => s.modality_class === mod);
+        const d = (destStops || []).find((s: any) => s.modality_class === mod);
+        if (!o || !d || o.station_id === d.station_id) continue;
+        if (haversineM(o.latitude, o.longitude, d.latitude, d.longitude) < 2500) continue;
+
+        const accM = haversineM(originLat, originLng, o.latitude, o.longitude);
+        const egrM = haversineM(d.latitude, d.longitude, destLat, destLng);
+        const trM = haversineM(o.latitude, o.longitude, d.latitude, d.longitude) * (mod === "METRO" ? 1.15 : 1.2);
+        const legs = [
+          {
+            order: 1,
+            modality_class: accM <= 800 ? "WALK" : "ROAD",
+            to_station_id: o.station_id,
+            to_station_name: o.name,
+            from_lat: originLat,
+            from_lng: originLng,
+            to_lat: o.latitude,
+            to_lng: o.longitude,
+            baseline_distance_m: Math.round(accM * 1.25),
+            baseline_duration_sec: Math.round((accM * 1.25) / (accM <= 800 ? 1.25 : 6.94)),
+          },
+          {
+            order: 2,
+            modality_class: mod,
+            from_station_id: o.station_id,
+            to_station_id: d.station_id,
+            from_station_name: o.name,
+            to_station_name: d.name,
+            from_lat: o.latitude,
+            from_lng: o.longitude,
+            to_lat: d.latitude,
+            to_lng: d.longitude,
+            line_name: o.metadata?.line_name || null,
+            baseline_distance_m: Math.round(trM),
+            baseline_duration_sec: Math.max(180, Math.round(trM / (mod === "METRO" ? 9.5 : 15))),
+          },
+          {
+            order: 3,
+            modality_class: egrM <= 1200 ? "WALK" : "ROAD",
+            from_station_id: d.station_id,
+            from_station_name: d.name,
+            to_station_name: finalDestLabel,
+            to_name: finalDestLabel,
+            from_lat: d.latitude,
+            from_lng: d.longitude,
+            to_lat: destLat,
+            to_lng: destLng,
+            baseline_distance_m: Math.round(egrM * 1.25),
+            baseline_duration_sec: Math.round((egrM * 1.25) / (egrM <= 1200 ? 1.25 : 6.94)),
+          },
+        ];
+        candidates.push({
+          candidate_id: `pg_${mod.toLowerCase()}`,
+          label: `Direct ${mod === "METRO" ? "Metro" : "Train"} via ${d.name}`,
+          legs,
+          total_duration_sec: legs.reduce((s, l) => s + l.baseline_duration_sec, 0),
+          total_distance_m: legs.reduce((s, l) => s + l.baseline_distance_m, 0),
+        });
+      }
     }
 
     // OpenTripPlanner 2 (India_GTFS) query before paid fallback
@@ -400,46 +460,81 @@ serve(async (req) => {
       );
     }
 
-    let chosen = valid.sort((a, b) => a.total_duration_sec - b.total_duration_sec)[0];
+    let chosen = valid.sort((a, b) => (a.rank_sec ?? a.total_duration_sec) - (b.rank_sec ?? b.total_duration_sec))[0];
     let usedLlm = false;
+    let usedModel: string | null = null;
     let summaryNarration = chosen.legs
-      .map((l: any, i: number) => `${i + 1}. ${l.modality_class}: ${l.to_station_name || l.to_name || "stop"}`)
+      .map((l: any, i: number) => `${i + 1}. ${l.modality_class}: ${l.to_station_name || l.to_name || finalDestLabel}`)
       .join(" -> ");
 
-    // Optional Gemini 2.5 Flash-Lite verification & narration (strict JSON)
+    // Optional Gemini verification & narration (strict JSON with model fallback chain)
     if (geminiApiKey) {
-      const gRes = await fetch(
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: "Validate station_ids, reject mixed METRO+TRAIN legs, rank for Indian commuters, and narrate step-by-step using ONLY supplied JSON." }],
-            },
-            contents: [{ role: "user", parts: [{ text: JSON.stringify({ verified_stations: Array.from(verifiedMap.values()), candidates }) }] }],
-            generationConfig: { temperature: 0.1, responseMimeType: "application/json" },
-          }),
-        }
-      );
-      if (gRes.ok) {
-        const gJson = await gRes.json();
-        const raw = gJson?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          const llmMatch = valid.find((c) => c.candidate_id === parsed.selected_candidate_id);
-          if (llmMatch) {
-            chosen = llmMatch;
-            usedLlm = true;
-            if (parsed.summary_narration) summaryNarration = parsed.summary_narration;
+      const preferredModel = Deno.env.get("GEMINI_MODEL") || "gemini-3.5-flash-lite";
+      const modelChain = Array.from(new Set([preferredModel, "gemini-2.5-flash-lite", "gemini-2.5-flash"]));
+      const sysText = [
+        "Verify every leg has valid station_ids from verified_stations and NO leg mixes METRO with SUBURBAN_RAIL/MAINLINE_RAIL.",
+        "Rank valid candidates for Indian commuters (prefer fewer transfers when time is similar).",
+        `Write crisp step-by-step narration naming the real origin station, rail/metro line names, any walk interchange (meters/min), and final destination "${finalDestLabel}" (never substitute the exit station name for the final destination).`,
+        'Return strict JSON: { "selected_candidate_id": string, "summary_narration": string }.',
+      ].join(" ");
+
+      for (const modelName of modelChain) {
+        try {
+          const gRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
+              body: JSON.stringify({
+                systemInstruction: { parts: [{ text: sysText }] },
+                contents: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          final_destination: finalDestLabel,
+                          verified_stations: Array.from(verifiedMap.values()),
+                          candidates: valid,
+                        }),
+                      },
+                    ],
+                  },
+                ],
+                generationConfig: { temperature: 0.1, responseMimeType: "application/json" },
+              }),
+            }
+          );
+
+          if (!gRes.ok) {
+            const errBody = await gRes.text();
+            console.warn(`Gemini model ${modelName} returned HTTP ${gRes.status}:`, errBody.slice(0, 300));
+            if (gRes.status === 404 || gRes.status === 400) continue;
+            break;
           }
+
+          const gJson = await gRes.json();
+          const raw = gJson?.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            const llmMatch = valid.find((c) => c.candidate_id === parsed.selected_candidate_id);
+            if (llmMatch) {
+              chosen = llmMatch;
+              usedLlm = true;
+              usedModel = modelName;
+              if (parsed.summary_narration) summaryNarration = parsed.summary_narration;
+              break;
+            }
+          }
+        } catch (llmErr) {
+          console.warn(`Gemini call failed for ${modelName}:`, llmErr);
         }
       }
     }
 
     // 4. Write validated skeleton back to persistent H3 Corridor Memory Cache
     const corridorKey = `${originH3}->${destH3}:multimodal:9`;
-    await supabase.from("corridor_memory_cache").upsert(
+    const { error: cacheWriteErr } = await supabase.from("corridor_memory_cache").upsert(
       [
         {
           corridor_key: corridorKey,
@@ -456,6 +551,9 @@ serve(async (req) => {
       ],
       { onConflict: "corridor_key" }
     );
+    if (cacheWriteErr) {
+      console.warn("corridor_memory_cache upsert error:", cacheWriteErr.message);
+    }
 
     return new Response(
       JSON.stringify({
@@ -469,7 +567,8 @@ serve(async (req) => {
           ...chosen,
           summary_narration: summaryNarration,
         },
-        meta: { usedPaidRouting, usedLlm, corridor_key: corridorKey },
+        candidates: valid,
+        meta: { usedPaidRouting, usedLlm, gemini_model: usedModel, corridor_key: corridorKey },
       }),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
