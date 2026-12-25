@@ -23,8 +23,10 @@ function interpolatePoints(startLat, startLng, endLat, endLng, count = 18) {
   return points;
 }
 
-function normalizeLegacyLeg(leg, idx, total) {
+function normalizeLegacyLeg(leg, idx, total, ctx = {}) {
   const isTrain = leg.type === 'train';
+  const isFirstLeg = idx === 0;
+  const isFinalLeg = idx === total - 1;
   const distKm = parseFloat(leg.distanceKm || 0);
   const distM = Math.round(distKm * 1000);
   const durSec = Math.round((leg.durationMin || 0) * 60);
@@ -32,11 +34,34 @@ function normalizeLegacyLeg(leg, idx, total) {
   let modality_class = MODALITY_CLASS.ROAD;
   if (isTrain) {
     modality_class = MODALITY_CLASS.MAINLINE_RAIL;
-  } else if (idx === total - 1 && distM <= 1200 && distM > 0) {
+  } else if (isFinalLeg && distM <= 1200 && distM > 0) {
     modality_class = MODALITY_CLASS.WALK;
-  } else if (idx === 0 && distM <= 800 && distM > 0) {
+  } else if (isFirstLeg && distM <= 800 && distM > 0) {
     modality_class = MODALITY_CLASS.WALK;
   }
+
+  const finalDestLabel = ctx.destName?.split(',')?.[0]?.trim() || leg.destName || 'Destination';
+  const targetLat = leg.targetLat ?? (
+    isFinalLeg
+      ? ctx.destLat
+      : isFirstLeg
+        ? (leg.station?.lat ?? ctx.originStation?.lat)
+        : (leg.destStation?.lat ?? ctx.destStation?.lat)
+  ) ?? null;
+  const targetLng = leg.targetLng ?? (
+    isFinalLeg
+      ? ctx.destLng
+      : isFirstLeg
+        ? (leg.station?.lng ?? ctx.originStation?.lng)
+        : (leg.destStation?.lng ?? ctx.destStation?.lng)
+  ) ?? null;
+  const targetName = leg.targetName ?? (
+    isFinalLeg
+      ? finalDestLabel
+      : isFirstLeg
+        ? (leg.station?.name ?? ctx.originStation?.name ?? leg.destName)
+        : (leg.destStation?.name ?? ctx.destStation?.name ?? leg.destName)
+  ) ?? null;
 
   return {
     ...leg,
@@ -45,6 +70,9 @@ function normalizeLegacyLeg(leg, idx, total) {
     type: modality_class === MODALITY_CLASS.WALK ? 'walk' : isTrain ? 'train' : 'road',
     from_station_name: leg.originStation?.name || leg.originName || null,
     to_station_name: leg.destStation?.name || leg.station?.name || leg.destName || null,
+    targetLat,
+    targetLng,
+    targetName,
     line_name: isTrain ? (leg.line_name || 'Suburban / Mainline Rail') : null,
     line_color: isTrain ? '#F59E0B' : null,
     stops_count: isTrain ? Math.max(1, Math.round(distKm / 2.8)) : null,
@@ -108,6 +136,7 @@ function hydrateHybridLegs(apiLegs, originLat, originLng, destLat, destLng, fall
       coords,
       targetLat: eLat,
       targetLng: eLng,
+      targetName: toName,
     };
   });
 }
@@ -139,9 +168,13 @@ export function useTrainJourney({
 
   const routeDataRef = useRef(null);
   const minDistToAlightingRef = useRef(Infinity);
+  const initialLeg2DistRef = useRef(null);
+  const hasMovedOnLeg2Ref = useRef(false);
 
   const resetOvershoot = useCallback(() => {
     minDistToAlightingRef.current = Infinity;
+    initialLeg2DistRef.current = null;
+    hasMovedOnLeg2Ref.current = false;
     setMissedStopInfo(null);
   }, []);
 
@@ -241,7 +274,15 @@ export function useTrainJourney({
         targetDestName
       );
 
-      const typedLegs = result.legs.map((leg, idx) => normalizeLegacyLeg(leg, idx, result.legs.length));
+      const typedLegs = result.legs.map((leg, idx) =>
+        normalizeLegacyLeg(leg, idx, result.legs.length, {
+          originStation: result.originStation,
+          destStation: result.destStation,
+          destLat: targetDestLat,
+          destLng: targetDestLng,
+          destName: targetDestName,
+        })
+      );
       const summary = typedLegs
         .map((l, i) => {
           if (l.modality_class === MODALITY_CLASS.WALK) return `${i + 1}. Walk ${l.distanceKm} km (${l.timeStr}) to ${l.to_station_name}`;
@@ -293,6 +334,8 @@ export function useTrainJourney({
   const setLeg = useCallback((index) => {
     if (index >= 0 && index < legs.length) {
       minDistToAlightingRef.current = Infinity;
+      initialLeg2DistRef.current = null;
+      hasMovedOnLeg2Ref.current = false;
       setMissedStopInfo(null);
       setActiveLegIndex(index);
     }
@@ -300,11 +343,13 @@ export function useTrainJourney({
 
   const nextLeg = useCallback(() => {
     minDistToAlightingRef.current = Infinity;
+    initialLeg2DistRef.current = null;
+    hasMovedOnLeg2Ref.current = false;
     setMissedStopInfo(null);
     setActiveLegIndex((prev) => Math.min(prev + 1, legs.length - 1));
   }, [legs.length]);
 
-  // Automatic leg progression (350m origin / 450m destination station thresholds)
+  // Automatic leg progression (350m origin / 450m destination station thresholds + past-station fallback)
   useEffect(() => {
     if (!isTrainMode || !currentLat || !currentLng || legs.length < 2) return;
     const activeLeg = legs[activeLegIndex];
@@ -317,6 +362,8 @@ export function useTrainJourney({
       const distToStation = distanceM(currentLat, currentLng, originStation.lat, originStation.lng);
       if (distToStation <= 350 || isTrainJourneyDetected) {
         minDistToAlightingRef.current = Infinity;
+        initialLeg2DistRef.current = null;
+        hasMovedOnLeg2Ref.current = false;
         setActiveLegIndex(1);
       }
       return;
@@ -325,6 +372,13 @@ export function useTrainJourney({
     if (RAIL_AND_METRO.has(activeLeg.modality_class) && targetLat != null && targetLng != null) {
       const distToAlighting = distanceM(currentLat, currentLng, targetLat, targetLng);
 
+      if (initialLeg2DistRef.current === null) {
+        initialLeg2DistRef.current = distToAlighting;
+      }
+      if (initialLeg2DistRef.current - distToAlighting >= 250 || distToAlighting <= 1500) {
+        hasMovedOnLeg2Ref.current = true;
+      }
+
       if (distToAlighting < minDistToAlightingRef.current) {
         minDistToAlightingRef.current = distToAlighting;
       }
@@ -332,9 +386,39 @@ export function useTrainJourney({
       // Advance cleanly when within 450m of destination station
       if (distToAlighting <= 450 && activeLegIndex < legs.length - 1) {
         minDistToAlightingRef.current = Infinity;
+        initialLeg2DistRef.current = null;
+        hasMovedOnLeg2Ref.current = false;
         setMissedStopInfo(null);
         setActiveLegIndex(activeLegIndex + 1);
         return;
+      }
+
+      // Safe fallback: if a GPS fix skipped the 450m station circle and the traveler is now
+      // significantly closer to the final destination than destStation is (after moving on Leg 2),
+      // advance cleanly from Leg 2 -> Leg 3 so the final-leg alarm is never trapped behind Leg 2.
+      if (
+        activeLegIndex === 1 &&
+        activeLegIndex < legs.length - 1 &&
+        hasMovedOnLeg2Ref.current &&
+        destLat != null &&
+        destLng != null &&
+        destStation?.lat != null &&
+        destStation?.lng != null
+      ) {
+        const distToDest = distanceM(currentLat, currentLng, destLat, destLng);
+        const distBetweenDestStationAndDest = distanceM(destStation.lat, destStation.lng, destLat, destLng);
+        if (
+          distBetweenDestStationAndDest > 500 &&
+          distToDest < distBetweenDestStationAndDest * 0.85 &&
+          distToAlighting > 600
+        ) {
+          minDistToAlightingRef.current = Infinity;
+          initialLeg2DistRef.current = null;
+          hasMovedOnLeg2Ref.current = false;
+          setMissedStopInfo(null);
+          setActiveLegIndex(activeLegIndex + 1);
+          return;
+        }
       }
 
       // Overshoot / Missed-Stop Detection (> 1 km past closest approach <= 1.5 km)
@@ -351,7 +435,7 @@ export function useTrainJourney({
         });
       }
     }
-  }, [isTrainMode, currentLat, currentLng, activeLegIndex, originStation, destStation, isTrainJourneyDetected, legs]);
+  }, [isTrainMode, currentLat, currentLng, activeLegIndex, originStation, destStation, destLat, destLng, isTrainJourneyDetected, legs]);
 
   // Live remaining ETA updates across active + upcoming legs
   useEffect(() => {

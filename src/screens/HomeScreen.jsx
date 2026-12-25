@@ -58,6 +58,7 @@ export default function HomeScreen() {
     exitGateNote: null,
   });
   const alertedLegsRef = useRef(new Set());
+  const triggeredLegIndexRef = useRef(null);
 
   // Left-side sliding drawer state (max 50vw desktop/tablet, 85vw mobile)
   const [isPanelOpen, setIsPanelOpen] = useState(true);
@@ -83,12 +84,12 @@ export default function HomeScreen() {
 
   const { startSOS, stopSOS, isSosActive, updateCount, sosError } = useSosTracking();
 
-  // Fetch Road Route Helper
-  const fetchRoadRoute = useCallback(async (targetLat, targetLng, originLat = null, originLng = null) => {
+  // Fetch Road Route Helper (supports silent background reroutes with no flashing loader)
+  const fetchRoadRoute = useCallback(async (targetLat, targetLng, originLat = null, originLng = null, { silent = false } = {}) => {
     const fromLat = originLat ?? currentLat;
     const fromLng = originLng ?? currentLng;
     if (!fromLat || !fromLng || !targetLat || !targetLng) return;
-    setIsRouting(true);
+    if (!silent) setIsRouting(true);
     try {
       const data = await getDirections(fromLat, fromLng, targetLat, targetLng);
       if (data.geometry && data.geometry.coordinates) {
@@ -109,23 +110,25 @@ export default function HomeScreen() {
 
         setJSON('cached_route', { routeCoords: formattedCoords, timestamp: Date.now() });
 
-        try {
-          const lats = formattedCoords.map((c) => c.latitude);
-          const lngs = formattedCoords.map((c) => c.longitude);
-          downloadRouteTiles(`route_${Date.now()}`, {
-            minLat: Math.min(...lats),
-            maxLat: Math.max(...lats),
-            minLng: Math.min(...lngs),
-            maxLng: Math.max(...lngs),
-          });
-        } catch (tileErr) {
-          console.warn('Offline tile download failed (non-critical):', tileErr);
+        if (!silent) {
+          try {
+            const lats = formattedCoords.map((c) => c.latitude);
+            const lngs = formattedCoords.map((c) => c.longitude);
+            downloadRouteTiles(`route_${Date.now()}`, {
+              minLat: Math.min(...lats),
+              maxLat: Math.max(...lats),
+              minLng: Math.min(...lngs),
+              maxLng: Math.max(...lngs),
+            });
+          } catch (tileErr) {
+            console.warn('Offline tile download failed (non-critical):', tileErr);
+          }
         }
       }
     } catch (e) {
       console.error('Routing Error', e);
     }
-    setIsRouting(false);
+    if (!silent) setIsRouting(false);
   }, [currentLat, currentLng, setCurrentDurationMin, setRouteCoords]);
 
   // GPS Location Updates, Live Blue Path Trimming & Off-Route Recalculation
@@ -199,7 +202,7 @@ export default function HomeScreen() {
           lastRerouteTime.current = now;
           lastRerouteLoc.current = { lat, lng };
           isReroutingRef.current = true;
-          fetchRoadRoute(destLat, destLng, lat, lng).finally(() => {
+          fetchRoadRoute(destLat, destLng, lat, lng, { silent: true }).finally(() => {
             isReroutingRef.current = false;
           });
         }
@@ -273,6 +276,7 @@ export default function HomeScreen() {
   useEffect(() => {
     if (!alarmSet) {
       alertedLegsRef.current.clear();
+      triggeredLegIndexRef.current = null;
       setAlarmOverlayMeta({
         stageLabel: null,
         customMessage: null,
@@ -285,6 +289,7 @@ export default function HomeScreen() {
   // Helper: reverse route back to a missed station (>1 km overshoot)
   const handleReverseRouteToMissed = useCallback(async () => {
     if (!missedStopInfo?.lat || !missedStopInfo?.lng) return;
+    triggeredLegIndexRef.current = null;
     setShowAlarmOverlay(false);
     setAlarmTriggered(false);
     clearMissedStop();
@@ -317,6 +322,7 @@ export default function HomeScreen() {
       // Leg 3 / WALK leg: smooth quiet visual/voice pedestrian guidance (NO loud siren)
       if (mod === 'WALK') {
         alertedLegsRef.current.add(activeLegIndex);
+        triggeredLegIndexRef.current = activeLegIndex;
         const meters = activeLeg.baseline_distance_m != null
           ? Math.round(activeLeg.baseline_distance_m)
           : Math.round(parseFloat(activeLeg.distanceKm || 0) * 1000);
@@ -338,8 +344,10 @@ export default function HomeScreen() {
         return;
       }
 
-      const targetLat = activeLeg.targetLat ?? (activeLegIndex === 0 ? originStation?.lat : destStation?.lat);
-      const targetLng = activeLeg.targetLng ?? (activeLegIndex === 0 ? originStation?.lng : destStation?.lng);
+      const isFirstLeg = activeLegIndex === 0;
+      const isFinalLeg = activeLegIndex === trainLegs.length - 1;
+      const targetLat = activeLeg.targetLat ?? (isFinalLeg ? destLat : isFirstLeg ? originStation?.lat : destStation?.lat);
+      const targetLng = activeLeg.targetLng ?? (isFinalLeg ? destLng : isFirstLeg ? originStation?.lng : destStation?.lng);
       const straightKm = currentLat && currentLng && targetLat != null && targetLng != null
         ? distanceM(currentLat, currentLng, targetLat, targetLng) / 1000
         : null;
@@ -350,17 +358,36 @@ export default function HomeScreen() {
       let exitGateNote = activeLeg.from_gate || activeLeg.to_gate || null;
 
       if (mod === 'ROAD') {
-        // Leg 1 (Road): alert 3 minutes before reaching the boarding Metro/Train station
-        const leadMin = 3;
         const speedKmh = Math.max(avgSpeed || 0, 25);
         const legRemainingMin = straightKm != null
           ? (straightKm / speedKmh) * 60
           : activeLeg.durationMin;
-        const maxPlausibleKm = Math.max(1.5, (leadMin / 60) * 75 + 1.0);
-        if (legRemainingMin != null && legRemainingMin <= leadMin && (straightKm == null || straightKm <= maxPlausibleKm)) {
-          shouldFireLeg = true;
-          stageLabel = 'BOARDING SOON';
-          customMessage = `3 min to ${activeLeg.to_station_name || originStation?.name || 'boarding station'}. Prepare to board!`;
+
+        if (!isFinalLeg) {
+          // Earlier ROAD leg (e.g. Leg 1 to boarding station): alert 3 min before (capped if shorter)
+          const rawLeadMin = 3;
+          const leadMin = activeLeg.durationMin > 0 && activeLeg.durationMin < rawLeadMin
+            ? Math.max(1, activeLeg.durationMin)
+            : rawLeadMin;
+          const maxPlausibleKm = Math.max(1.5, (leadMin / 60) * 75 + 1.0);
+          if (legRemainingMin != null && legRemainingMin <= leadMin && (straightKm == null || straightKm <= maxPlausibleKm)) {
+            shouldFireLeg = true;
+            stageLabel = 'BOARDING SOON';
+            customMessage = `${Math.max(1, Math.round(legRemainingMin))} min to ${activeLeg.targetName || activeLeg.to_station_name || originStation?.name || 'boarding station'}. Prepare to board!`;
+          }
+        } else {
+          // Final ROAD leg (e.g. Leg 3 to traveler's destination): respect user's alarmMinutes slider
+          const baseLeadMin = Math.max(1, alarmMinutes || 5);
+          const leadMin = activeLeg.durationMin > 0 && activeLeg.durationMin < baseLeadMin
+            ? Math.max(1, activeLeg.durationMin)
+            : baseLeadMin;
+          const maxPlausibleKm = Math.max(1.5, (leadMin / 60) * 75 + 1.0);
+          if (legRemainingMin != null && legRemainingMin <= leadMin && (straightKm == null || straightKm <= maxPlausibleKm)) {
+            shouldFireLeg = true;
+            stageLabel = 'ARRIVING SOON';
+            const finalDestLabel = activeLeg.targetName || activeLeg.to_station_name || destName?.split(',')?.[0]?.trim() || 'your destination';
+            customMessage = `Arriving at ${finalDestLabel} in ~${Math.max(1, Math.round(legRemainingMin))} min! Please get ready.`;
+          }
         }
       } else {
         // Leg 2 (METRO / SUBURBAN_RAIL / MAINLINE_RAIL / RRTS): chosen lead time OR 2 stops before alighting
@@ -387,14 +414,25 @@ export default function HomeScreen() {
         }
       }
 
-      if (shouldFireLeg) {
+      // Tight arrival guard: force-ring immediately within 150m of target so arrival never stays silent
+      const isArrivalForceRing =
+        hasSpeedExceeded2mps &&
+        straightKm != null &&
+        straightKm <= 0.15 &&
+        !alertedLegsRef.current.has(activeLegIndex);
+
+      if (shouldFireLeg || isArrivalForceRing) {
         consecutiveAlarmTriggersRef.current += 1;
-        if (consecutiveAlarmTriggersRef.current >= 2) {
+        if (consecutiveAlarmTriggersRef.current >= 2 || isArrivalForceRing) {
           consecutiveAlarmTriggersRef.current = 0;
           alertedLegsRef.current.add(activeLegIndex);
+          triggeredLegIndexRef.current = activeLegIndex;
+          const fallbackLabel = isFinalLeg
+            ? (activeLeg.targetName || activeLeg.to_station_name || destName?.split(',')?.[0]?.trim() || 'your destination')
+            : (activeLeg.targetName || activeLeg.to_station_name || (isFirstLeg ? originStation?.name : destStation?.name) || 'your stop');
           setAlarmOverlayMeta({
-            stageLabel,
-            customMessage,
+            stageLabel: customMessage ? stageLabel : (isFinalLeg ? 'ARRIVED' : stageLabel),
+            customMessage: customMessage || `You have arrived at ${fallbackLabel}!`,
             isWalkGuidance: false,
             exitGateNote,
           });
@@ -471,6 +509,7 @@ export default function HomeScreen() {
     isTrainMode,
     activeLeg,
     activeLegIndex,
+    trainLegs.length,
     originStation,
     destStation,
     avgSpeed,
@@ -1054,13 +1093,17 @@ export default function HomeScreen() {
           missedStopInfo={missedStopInfo}
           onReverseRoute={handleReverseRouteToMissed}
           onDismiss={() => {
+            const dismissedLegIdx = triggeredLegIndexRef.current;
+            triggeredLegIndexRef.current = null;
             setShowAlarmOverlay(false);
-            if (isTrainMode && activeLegIndex < trainLegs.length - 1) {
+            if (isTrainMode && dismissedLegIdx !== null && dismissedLegIdx < trainLegs.length - 1) {
               // Auto-advance alarm readiness to the next leg in Multi-Leg Cascade
+              consecutiveAlarmTriggersRef.current = 0;
               setAlarmTriggered(false);
             } else {
               setAlarmSet(false);
               setAlarmTriggered(false);
+              consecutiveAlarmTriggersRef.current = 0;
             }
           }}
         />

@@ -4,11 +4,13 @@ import { locationService } from '../platform/platformAdapter';
 const GPS_OPTIONS = {
   enableHighAccuracy: true,
   maximumAge: 0,
-  timeout: 10000,
+  timeout: 15000,
 };
 
 const WATCHDOG_INTERVAL_MS = 5000;
-const STALE_FIX_THRESHOLD_MS = 8000;
+const SOFT_KICKSTART_THRESHOLD_MS = 10000;
+const STALE_FIX_THRESHOLD_MS = 12000;
+const HARD_RESTART_THRESHOLD_MS = 20000;
 const RECOVERY_BACKOFF_MS = 2500;
 const MAX_COARSE_ACCURACY_M = 250;
 const SHARP_FIX_ACCURACY_M = 100;
@@ -53,6 +55,8 @@ export const useGpsTracking = (onLocationUpdate) => {
     let watchId = null;
     let restartTimer = null;
     let lastFixTs = Date.now();
+    let lastWatchRestartTs = Date.now();
+    let lastKickstartTs = 0;
     let hasReceivedFix = false;
     let lastAcceptedFix = null; // { latitude, longitude, accuracy, timestamp }
 
@@ -155,6 +159,7 @@ export const useGpsTracking = (onLocationUpdate) => {
 
     const triggerOneShotKickstart = () => {
       if (unmounted || permissionDenied) return;
+      lastKickstartTs = Date.now();
       locationService
         .getCurrentPosition(GPS_OPTIONS)
         .then(handlePosition)
@@ -165,34 +170,44 @@ export const useGpsTracking = (onLocationUpdate) => {
 
     const startWatch = () => {
       if (unmounted || permissionDenied) return;
+      lastWatchRestartTs = Date.now();
       clearCurrentWatch();
       watchId = locationService.watchPosition(handlePosition, handleError, GPS_OPTIONS);
     };
 
     startWatch();
 
-    // Watchdog: every 5s check if GPS stalled (>8s without a fresh fix while visible)
+    // Two-stage watchdog:
+    // 1. At 10s without a fix: gentle one-shot getCurrentPosition nudge (does NOT abort an in-flight GPS lock!)
+    // 2. At 20s without a fix (rate-limited to once per 20s): full watchPosition restart to unstick Android Chrome.
     const watchdogId = setInterval(() => {
       if (unmounted || permissionDenied) return;
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
 
-      const ageMs = Date.now() - lastFixTs;
-      if (ageMs > STALE_FIX_THRESHOLD_MS) {
-        if (hasReceivedFix) {
-          setIsStale(true);
-        }
+      const now = Date.now();
+      const ageMs = now - lastFixTs;
+
+      if (ageMs > STALE_FIX_THRESHOLD_MS && hasReceivedFix) {
+        setIsStale(true);
+      }
+
+      if (ageMs > HARD_RESTART_THRESHOLD_MS && now - lastWatchRestartTs > HARD_RESTART_THRESHOLD_MS) {
         startWatch();
+        triggerOneShotKickstart();
+      } else if (ageMs > SOFT_KICKSTART_THRESHOLD_MS && now - lastKickstartTs > SOFT_KICKSTART_THRESHOLD_MS) {
         triggerOneShotKickstart();
       }
     }, WATCHDOG_INTERVAL_MS);
 
-    // Recover immediately when tab returns to foreground / screen wakes up
+    // Recover silently in the background when tab returns to foreground / screen wakes up
     const handleVisibilityChange = () => {
       if (unmounted || permissionDenied) return;
       if (document.visibilityState === 'visible') {
         const ageMs = Date.now() - lastFixTs;
-        if (!hasReceivedFix || ageMs > 5000) {
+        if (!hasReceivedFix || ageMs > 15000) {
           startWatch();
+          triggerOneShotKickstart();
+        } else if (ageMs > 6000) {
           triggerOneShotKickstart();
         }
       }

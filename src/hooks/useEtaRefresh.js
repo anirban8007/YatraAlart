@@ -75,19 +75,23 @@ export function useEtaRefresh({
   }, [destLat, destLng, isTrainMode, setRouteCoords]);
 
   useEffect(() => {
-    if (!destLat || !destLng || isTrainMode) return;
+    if (!destLat || !destLng || isTrainMode) return undefined;
 
-    const updateInterval = setInterval(async () => {
-      if (isTrainRef.current) return;
+    let inFlight = false;
+    let lastRefreshTs = 0;
+
+    const runBackgroundRefresh = async () => {
+      if (isTrainRef.current || inFlight) return;
       const lat = latestLoc.current.lat;
       const lng = latestLoc.current.lng;
-      if (!lat || !lng) return;
-
-      const offline = !navigator.onLine || offlineModeRef.current;
-      setIsOffline(offline);
-
       const dLat = latestDest.current.lat;
       const dLng = latestDest.current.lng;
+      if (!lat || !lng || !dLat || !dLng) return;
+
+      inFlight = true;
+      lastRefreshTs = Date.now();
+      const offline = !navigator.onLine || offlineModeRef.current;
+      setIsOffline(offline);
 
       // Use the live filtered GPS coordinate directly.
       // (A low-gain Kalman filter sampled once per 30s lagged kilometers behind moving vehicles/trains
@@ -130,9 +134,36 @@ export function useEtaRefresh({
             : `${estimatedMin} min`
         );
       }
-    }, 30000);
+      inFlight = false;
+    };
 
-    return () => clearInterval(updateInterval);
+    const updateInterval = setInterval(runBackgroundRefresh, 30000);
+
+    // Mobile Chrome throttles setInterval when the screen dims or tab goes backgrounded;
+    // refresh silently in the background as soon as the traveler wakes the screen or reconnects.
+    const handleWakeOrReconnect = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (Date.now() - lastRefreshTs > 10000) {
+        runBackgroundRefresh();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleWakeOrReconnect);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleWakeOrReconnect);
+    }
+
+    return () => {
+      clearInterval(updateInterval);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleWakeOrReconnect);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleWakeOrReconnect);
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [destLat, destLng, isTrainMode]);
 
