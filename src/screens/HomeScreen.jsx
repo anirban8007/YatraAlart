@@ -113,6 +113,41 @@ export default function HomeScreen() {
 
         if (!silent) {
           try {
+            const finalDestLabel = destName?.split(',')?.[0]?.trim() || 'Destination';
+            const distM = Math.round((parseFloat(data.distance_km) || 0) * 1000);
+            const durSec = Math.round((data.duration_min || 0) * 60);
+            window.dispatchEvent(
+              new CustomEvent('yatraalert:active-route-changed', {
+                detail: {
+                  mode: 'road',
+                  candidateId: null,
+                  label: 'Road Route',
+                  legs: [
+                    {
+                      id: 'road_leg_1',
+                      order: 1,
+                      modality_class: 'ROAD',
+                      type: 'road',
+                      from_station_name: 'Current Location',
+                      to_station_name: finalDestLabel,
+                      line_name: null,
+                      line_color: null,
+                      is_transfer: false,
+                      baseline_distance_m: distM,
+                      baseline_duration_sec: durSec,
+                      targetLat,
+                      targetLng,
+                      coords: formattedCoords,
+                    },
+                  ],
+                },
+              })
+            );
+          } catch (_e) {
+            // Non-critical event hook
+          }
+
+          try {
             const lats = formattedCoords.map((c) => c.latitude);
             const lngs = formattedCoords.map((c) => c.longitude);
             downloadRouteTiles(`route_${Date.now()}`, {
@@ -675,6 +710,15 @@ export default function HomeScreen() {
     setShowAlarmOverlay(false);
     clearTrainMode();
     setTravelMode('road');
+    try {
+      window.dispatchEvent(
+        new CustomEvent('yatraalert:active-route-changed', {
+          detail: { mode: 'clear' },
+        })
+      );
+    } catch (_e) {
+      // Non-critical event hook
+    }
     // DPDP Rules 7 & 8: auto-purge raw GPS trace after trip completion
     purgeCompletedTripTrace({
       durationMin: initialDurationMinRef.current,

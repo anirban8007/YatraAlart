@@ -11,6 +11,41 @@ const RAIL_AND_METRO = new Set([
   MODALITY_CLASS.RRTS,
 ]);
 
+function emitActiveRouteChanged(candidate, activeLegs = []) {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent('yatraalert:active-route-changed', {
+        detail: {
+          mode: 'train_road',
+          candidateId: candidate?.candidate_id || candidate?.selectedCandidateId || null,
+          label: candidate?.label || 'Multi-Modal Route',
+          legs: activeLegs.map((leg) => ({
+            id: leg.id,
+            order: leg.order,
+            modality_class: leg.modality_class,
+            type: leg.type,
+            from_station_name: leg.from_station_name || leg.originName,
+            to_station_name: leg.to_station_name || leg.destName || leg.targetName,
+            line_name: leg.line_name || null,
+            line_color: leg.line_color || null,
+            is_transfer: Boolean(leg.is_transfer),
+            baseline_distance_m:
+              leg.baseline_distance_m ?? Math.round((parseFloat(leg.distanceKm) || 0) * 1000),
+            baseline_duration_sec:
+              leg.baseline_duration_sec ?? Math.round((leg.durationMin || 0) * 60),
+            targetLat: leg.targetLat,
+            targetLng: leg.targetLng,
+            coords: leg.coords || [],
+          })),
+        },
+      })
+    );
+  } catch (_e) {
+    // Non-critical event hook for external simulator sync
+  }
+}
+
 function interpolatePoints(startLat, startLng, endLat, endLng, count = 18) {
   const points = [];
   for (let i = 0; i <= count; i++) {
@@ -133,6 +168,7 @@ function hydrateHybridLegs(apiLegs, originLat, originLng, destLat, destLng, fall
       to_station_id: leg.to_station_id || null,
       line_name: leg.line_name || null,
       line_color: leg.line_color || (mod === MODALITY_CLASS.METRO ? '#4F46E5' : null),
+      is_transfer: Boolean(leg.is_transfer),
       stops_count: leg.stops_count ?? null,
       from_gate: leg.from_gate || null,
       to_gate: leg.to_gate || null,
@@ -262,6 +298,8 @@ export function useTrainJourney({
     if (setRouteDistance) setRouteDistance(totalDistKm);
     if (setRouteTime) setRouteTime(totalTimeStr);
     if (setRouteCoords) setRouteCoords(combinedCoords);
+
+    emitActiveRouteChanged(candidate, hydratedLegs);
   }, [setCurrentDurationMin, setRouteDistance, setRouteTime, setRouteCoords]);
 
   const startTrainMode = useCallback(async (customDest = null, options = {}) => {
@@ -381,6 +419,16 @@ export function useTrainJourney({
       if (setRouteDistance) setRouteDistance(result.totalDistanceKm);
       if (setRouteTime) setRouteTime(result.totalTimeStr);
       if (setRouteCoords) setRouteCoords(result.combinedCoords);
+
+      emitActiveRouteChanged(
+        {
+          candidate_id: result.selectedCandidateId || null,
+          label:
+            (result.candidates || []).find((c) => c.candidate_id === result.selectedCandidateId)?.label ||
+            'Multi-Modal Route',
+        },
+        typedLegs
+      );
 
       setIsCalculating(false);
       return { ok: true, error: null };
